@@ -285,6 +285,7 @@ class PlanEntry(BaseModel):
         exclude_if=lambda v: v is None,
         description="Full activity hold start, including any part before this run",
     )
+    safe_hold: bool = Field(default=False, exclude_if=lambda v: v is False)
     activity_hold_end: float | None = Field(
         default=None,
         exclude_if=lambda v: v is None,
@@ -556,8 +557,9 @@ class PlanEntry(BaseModel):
 
     @property
     def activity_mode(self) -> ACSMode:
-        """The ACS mode an activity entry is held in: DESAT for a thruster
-        momentum dump, ACTIVITY for any other."""
+        """The ACS mode during the stationary part of this activity."""
+        if self.safe_hold:
+            return ACSMode.SAFE
         return ACSMode.DESAT if self.desaturation else ACSMode.ACTIVITY
 
     @computed_field  # type: ignore[prop-decorator]
