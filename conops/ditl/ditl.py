@@ -960,7 +960,9 @@ class DITL(DITLMixin, DITLStats):
             entry.activity_hold_begin = float(entry.begin) + entry.slewtime
         if entry.activity_hold_end is None:
             entry.activity_hold_end = float(entry.end)
-        resumed = entry.activity_hold_begin < max(float(entry.begin), self.ustart)
+        resumed = entry.activity_resumed or entry.activity_hold_begin < max(
+            float(entry.begin), self.ustart
+        )
         entry.begin = max(float(entry.begin), self.ustart)
         entry.end = min(float(entry.end), self.uend)
         if resumed:
