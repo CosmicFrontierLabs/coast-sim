@@ -169,6 +169,7 @@ class PlanEntry(BaseModel):
             "insaa",
             "roll",
             "slewdist",
+            "great_circle_deg",
             "done",
             "exposure",
             "exporig",
@@ -389,6 +390,10 @@ class PlanEntry(BaseModel):
         default_factory=lambda: ([], []), exclude=True
     )
     slewdist: float = 0.0
+    great_circle_deg: float = 0.0
+    """The great-circle angle between the pointings the entry's slew joins,
+    in degrees, beside ``slewdist``, the rotation flown; what a slew
+    requirement class is written in."""
     ss_min: float = 1000
     ss_max: float = 1e6
     _exptime: float | None = PrivateAttr(default=None)

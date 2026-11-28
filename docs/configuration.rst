@@ -2012,6 +2012,13 @@ those observed, its visits and science, and its budget and the fraction used (se
    # Or use defaults
    categories = ObservationCategories.default_categories()
 
+requirements
+~~~~~~~~~~~~
+
+``MissionConfig.requirements`` is a list of mission requirements, such as slew
+times by class and limits on telemetry quantities. They are checked against a
+plan and a run and do not constrain either. See :doc:`requirements`.
+
 scheduler
 ~~~~~~~~~
 

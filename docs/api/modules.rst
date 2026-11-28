@@ -51,6 +51,7 @@ Scheduling and Planning
    conops.benchmark.harness
    conops.benchmark.metrics
    conops.benchmark.scenarios
+   conops.requirements
    conops.schedulers
    conops.schedulers.allocator
    conops.schedulers.battery
