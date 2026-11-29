@@ -477,12 +477,16 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
         contact), as ACS reports the slew; then the entry's own
         attitude in ``SCIENCE`` or ``CHARGING`` mode, or the contact's
         ``track`` in ``PASS`` mode, and ``SLEWING`` power at the contact's
-        last attitude while it brakes to ``rest`` after its end. Only the
+        last attitude while it brakes to ``rest`` after its end. An activity
+        waits in ``IDLE`` at its attitude until its hold begins. Only the
         part from ``after`` counts, if given.
         """
         obstype = entry_obstype(entry)
+        hold_begin = entry.activity_hold_begin if obstype == ObsType.ACTIVITY else None
         key = (
             id(entry),
+            hold_begin,
+            entry.activity_mode if obstype == ObsType.ACTIVITY else None,
             float(entry.begin),
             float(entry.slewtime or 0),
             float(entry.end),
@@ -514,7 +518,7 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
         elif obstype == ObsType.CHARGE:
             mode = ACSMode.CHARGING
         elif obstype == ObsType.ACTIVITY:
-            mode = ACSMode.DESAT if entry.desaturation else ACSMode.IDLE
+            mode = entry.activity_mode
         else:
             self._addition_cache[key] = None
             return None
@@ -579,6 +583,8 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
                 step_mode = ACSMode.IDLE
             elif utime >= end:
                 step_mode = ACSMode.SLEWING
+            elif hold_begin is not None and utime < hold_begin:
+                return ACSMode.IDLE, own, None
             else:
                 step_mode = mode
             return (

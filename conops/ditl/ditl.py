@@ -854,6 +854,17 @@ class DITL(DITLMixin, DITLStats):
                 self._finish_active_entry(utime)
                 changed = True
             changed = self._command_entry(entry, utime) or changed
+        active = self._active_entry
+        if (
+            active is not None
+            and entry_obstype(active) == ObsType.ACTIVITY
+            and active.activity_hold_begin is not None
+            and utime >= active.activity_hold_begin
+        ):
+            if active.desaturation:
+                self.acs.begin_desaturation()
+            else:
+                self.acs.begin_activity_hold()
         return changed
 
     def _finish_expired_entry(self, utime: float) -> None:
@@ -883,6 +894,7 @@ class DITL(DITLMixin, DITLStats):
             self.acs.cancel_pending_slews(entry.obsid)
             self.acs.request_end_battery_charge(utime)
         elif obstype == ObsType.ACTIVITY:
+            self.acs.end_activity_hold()
             self.acs.cancel_pending_slews(entry.obsid)
             entry.end = min(float(entry.end), utime)
             self.log.log_event(
@@ -937,11 +949,9 @@ class DITL(DITLMixin, DITLStats):
         return True
 
     def _command_activity_entry(self, entry: PlanEntry, utime: float) -> None:
-        """Hold the entry's attitude in IDLE for the activity, slewing to it
-        first where the spacecraft is elsewhere."""
+        """Hold the entry's attitude for the activity in its mode, slewing to
+        it first where the spacecraft is elsewhere."""
         self.acs.end_science_observation(utime)
-        if entry.desaturation:
-            self.acs.begin_desaturation()
         if entry.activity_hold_begin is None:
             entry.activity_hold_begin = float(entry.begin) + entry.slewtime
         if entry.activity_hold_end is None:
