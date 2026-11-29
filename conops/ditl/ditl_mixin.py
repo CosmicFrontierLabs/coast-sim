@@ -147,7 +147,7 @@ class DITLMixin:
             acs_mode = ACSMode(int(mode))
         except (TypeError, ValueError):
             return None
-        if acs_mode in (ACSMode.IDLE, ACSMode.ACTIVITY, ACSMode.DESAT):
+        if acs_mode in (ACSMode.ACTIVITY, ACSMode.DESAT):
             # Dispatch holds the activity itself; a plan holds its entry.
             active = getattr(self, "_active_activity", None)
             modes = getattr(active, "instrument_modes", None)

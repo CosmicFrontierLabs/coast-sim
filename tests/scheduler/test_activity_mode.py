@@ -16,7 +16,7 @@ from conops.config import (
 from conops.config.data_generator import HousekeepingData
 from conops.config.instrument import InstrumentMode
 from conops.ditl import RollingHorizonDITL
-from conops.schedulers import PriorityScheduler
+from conops.schedulers import BatteryLedger, PriorityScheduler, SchedulingContext
 from conops.targets import Plan, ScheduledActivity
 
 from .planning_scenario import BEGIN, MIN, T0, make_config
@@ -154,3 +154,59 @@ def test_activity_mode_and_payload_load_execute_and_clear(kind, override, tmp_pa
     samples[0].acs_mode = ACSMode.IDLE
     run.mode[run.utime.index(samples[0].timestamp.timestamp())] = int(ACSMode.IDLE)
     assert run.validate_plan_matches_execution()
+
+
+@pytest.mark.parametrize("desaturation", [False, True])
+def test_battery_forecast_matches_execution_across_activity_wait(desaturation):
+    config = make_config(1, open_sky=True)
+    config.spacecraft_bus.power_draw = PowerDraw(
+        power_mode={ACSMode.IDLE: 600, ACSMode.ACTIVITY: 60, ACSMode.DESAT: 120}
+    )
+    config.payload.instruments = [
+        Instrument(
+            name="camera",
+            modes=[
+                InstrumentMode(name="IDLE", power_w=0),
+                InstrumentMode(name="SCIENCE", power_w=40),
+                InstrumentMode(name="calibration", power_w=30, observing=False),
+            ],
+        )
+    ]
+    end = BEGIN + timedelta(minutes=20)
+    ctx = SchedulingContext(config, BEGIN, end, step_size=60)
+    activity = ScheduledActivity(
+        name="Engineering",
+        begin=T0 + 10 * MIN,
+        duration_seconds=10 * MIN,
+        obsid=998000,
+        desaturation=desaturation,
+        instrument_modes={"camera": "calibration"},
+    )
+    entry = activity.plan_entry(config, ctx.initial_attitude(T0), begin=T0)
+    ledger = BatteryLedger(config, T0, entry.end, start_deficit_wh=0, step_size=60)
+    forecast = ledger.addition(entry)
+    assert forecast is not None
+    hold_watts = (120 if desaturation else 60) + 30
+    expected = [600 / 60] * 10 + [hold_watts / 60] * 10
+    assert forecast.deltas == pytest.approx(expected)
+
+    run = DITL(config=config, plan=Plan(entries=[entry]), begin=BEGIN, end=end)
+    run.step_size = 60
+    assert run.calc()
+    measured = [
+        (sample.power_bus + sample.power_payload) / 60
+        for sample in run.telemetry.housekeeping
+    ]
+    assert measured == pytest.approx(expected)
+    assert run.validate_plan_matches_execution() == []
+
+    # A rescheduled hold on the same entry must refresh the cached forecast.
+    entry.activity_hold_begin = None
+    immediate = ledger.addition(entry)
+    assert immediate is not None
+    assert immediate.deltas == pytest.approx([hold_watts / 60] * 20)
+    entry.desaturation = not desaturation
+    changed = ledger.addition(entry)
+    assert changed is not None
+    changed_watts = (60 if desaturation else 120) + 30
+    assert changed.deltas == pytest.approx([changed_watts / 60] * 20)

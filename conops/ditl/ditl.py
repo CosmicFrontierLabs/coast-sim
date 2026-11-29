@@ -828,15 +828,6 @@ class DITL(DITLMixin, DITLStats):
         if self.acs.in_safe_mode:
             return False
         changed = False
-        active = self._active_entry
-        if (
-            active is not None
-            and entry_obstype(active) == ObsType.ACTIVITY
-            and not active.desaturation
-            and active.activity_hold_begin is not None
-            and utime >= active.activity_hold_begin
-        ):
-            self.acs.begin_activity_hold()
         if (
             self._active_pass is not None
             and self.acs.current_pass is None
@@ -863,6 +854,17 @@ class DITL(DITLMixin, DITLStats):
                 self._finish_active_entry(utime)
                 changed = True
             changed = self._command_entry(entry, utime) or changed
+        active = self._active_entry
+        if (
+            active is not None
+            and entry_obstype(active) == ObsType.ACTIVITY
+            and active.activity_hold_begin is not None
+            and utime >= active.activity_hold_begin
+        ):
+            if active.desaturation:
+                self.acs.begin_desaturation()
+            else:
+                self.acs.begin_activity_hold()
         return changed
 
     def _finish_expired_entry(self, utime: float) -> None:
@@ -950,14 +952,10 @@ class DITL(DITLMixin, DITLStats):
         """Hold the entry's attitude for the activity in its mode, slewing to
         it first where the spacecraft is elsewhere."""
         self.acs.end_science_observation(utime)
-        if entry.desaturation:
-            self.acs.begin_desaturation()
         if entry.activity_hold_begin is None:
             entry.activity_hold_begin = float(entry.begin) + entry.slewtime
         if entry.activity_hold_end is None:
             entry.activity_hold_end = float(entry.end)
-        if not entry.desaturation and utime >= entry.activity_hold_begin:
-            self.acs.begin_activity_hold()
         resumed = entry.activity_hold_begin < max(float(entry.begin), self.ustart)
         entry.begin = max(float(entry.begin), self.ustart)
         entry.end = min(float(entry.end), self.uend)
