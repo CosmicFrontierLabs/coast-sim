@@ -34,7 +34,10 @@ def can_finish_before_recharge(
     floor = config.battery.minimum_charge_level * capacity
     if charge_wh < floor - ROUNDOFF:
         return False
-    end = min(hold_end, context.uend)
+    # Dispatch ends the hold at the first tick at or after ``hold_end``, and
+    # drains the whole of each step it holds through: a hold that ends between
+    # ticks is flown, in its own mode and load, to the tick that ends it.
+    end = min(context.ceil_step(hold_end), context.uend)
     state = drive_state.model_copy()
 
     def fly(begin: float, stop: float, *, charge_slew: Slew | None = None) -> bool:

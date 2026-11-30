@@ -59,6 +59,7 @@ def run_case(
     critical_offset=20 * MIN,
     critical_margin_wh=100,
     calibration_offset=0,
+    calibration_seconds=HOUR,
 ):
     config = configuration(hours)
     blocks = [
@@ -72,7 +73,7 @@ def run_case(
         ScheduledActivity(
             name="Calibration",
             begin=T0 + 6 * HOUR + calibration_offset,
-            duration_seconds=HOUR,
+            duration_seconds=calibration_seconds,
             fixed=True,
             instrument_modes={"camera": "calibration"},
             data_gb=0.25,
@@ -191,6 +192,21 @@ def test_a_due_block_waits_for_critical_recharge_without_zero_length_execution(
         c.args[0] for c in run._add_activity_data.call_args_list if c.args[0] > 0
     ] == [0.25]
     assert all(float(e.end) > float(e.begin) for e in run.plan)
+
+
+def test_a_hold_ending_between_ticks_is_priced_to_the_tick_that_ends_it():
+    """Dispatch holds an activity that ends off the grid until the next tick,
+    and drains the whole of that step at the hold's load: 10 Wh here, where
+    the 15 seconds left of the hold alone would take 2.5 Wh."""
+    run = run_case(
+        critical=True, critical_margin_wh=6.01, calibration_seconds=20 * MIN + 15
+    )
+    first, resumed = (e for e in run.plan if e.name == "Calibration")
+    assert first.activity_interruption.time == T0 + 6 * HOUR + 20 * MIN
+    assert first.activity_interruption.remaining_seconds == 15
+    assert resumed.activity_resumed and resumed.activity_finishes
+    assert min(run.batterylevel) >= run.battery.minimum_charge_level
+    assert not any(int(mode) == int(ACSMode.SAFE) for mode in run.mode)
 
 
 def test_unfinished_recharge_retains_the_remaining_work_at_the_run_boundary():
