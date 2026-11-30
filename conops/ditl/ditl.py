@@ -861,7 +861,9 @@ class DITL(DITLMixin, DITLStats):
             and active.activity_hold_begin is not None
             and utime >= active.activity_hold_begin
         ):
-            if active.desaturation:
+            if active.safe_hold:
+                self.acs.begin_safe_hold()
+            elif active.desaturation:
                 self.acs.begin_desaturation()
             else:
                 self.acs.begin_activity_hold()
@@ -907,6 +909,8 @@ class DITL(DITLMixin, DITLStats):
                 obsid=entry.obsid,
                 acs_mode=self.acs.acsmode,
             )
+            if entry.safe_hold:
+                self.acs.end_safe_hold()
             if entry.desaturation:
                 self.acs.end_desaturation()
                 if entry.activity_finishes:
