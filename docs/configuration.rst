@@ -1015,6 +1015,8 @@ this field when radiators are configured.
 * ``dissipation_coefficient_w_per_m2`` (float): Emitted flux cap for model calibration/backward compatibility
 * ``sun_loading_factor`` (float): Weighting factor applied to Sun exposure term
 * ``earth_loading_factor`` (float): Weighting factor applied to Earth exposure term
+* ``earth_flux_model`` (str): ``"uniform"`` (default) or ``"view_factor"``; see `Earth Flux Model`_
+* ``earth_albedo`` (float): Fraction [0, 1] of sunlight that the Earth reflects. Requires ``earth_flux_model="view_factor"``. Default 0
 * ``hard_constraint`` (optional): Keep-out constraint for invalid radiator pointing
 
 **RadiatorOrientation Attributes:**
@@ -1209,6 +1211,51 @@ Where:
 
 Positive :math:`Q_{net}` means net heat rejection (dumping heat).
 Negative :math:`Q_{net}` means net absorbed external radiative load.
+
+Earth Flux Model
+^^^^^^^^^^^^^^^^
+
+``earth_flux_model`` selects how the Earth loads a radiator.
+
+With ``"uniform"``, the default, the Earth term is the one in the equation
+above: ``earth_ir_flux_w_per_m2`` times the cosine exposure, at any distance
+from the Earth, absorbed with ``absorptivity``.
+
+With ``"view_factor"`` three things change:
+
+* **Distance.** The Earth term is multiplied by :math:`(R_E / r)^2`, where
+  :math:`R_E` is the Earth's mean radius and :math:`r` the distance from the
+  Earth's centre at that step. This is the view factor from a small plate to a
+  distant sphere. On an eccentric orbit the Earth load therefore falls between
+  perigee and apogee.
+* **Infrared absorption.** The Earth's infrared flux is absorbed with
+  ``emissivity``, because a surface absorbs thermal infrared as well as it
+  emits it. ``absorptivity`` is the solar value and applies to sunlight only.
+* **Albedo.** With ``earth_albedo`` above zero, the radiator also absorbs
+  sunlight reflected by the Earth.
+
+.. math::
+
+    Q_{earth} = A\,\eta\,f_{earth}\,E_{earth}\left(\frac{R_E}{r}\right)^2 \left[\epsilon F_{earth} + \alpha\,a\,S_0 \max(0, \cos\theta)\right]
+
+Here :math:`a` is ``earth_albedo`` and :math:`\theta` is the angle at the
+Earth's centre between the spacecraft and the Sun, so the albedo term is
+largest above the subsolar point and zero over the night side.
+
+``earth_loading_factor`` still multiplies the Earth terms, and its default is
+0.3. Set it to 1.0 to use ``earth_ir_flux_w_per_m2`` and ``earth_albedo``
+unscaled.
+
+The model is approximate close to the Earth: it treats the Earth as small
+compared with the distance, so it does not account for the part of the Earth's
+disc that a tilted radiator cannot see.
+
+The telemetry field ``radiator_earth_exposure`` and the scheduler's radiator
+exposure weights use the cosine exposure with either model.
+
+``RadiatorConfiguration.exposure_metrics()`` reports both for each radiator:
+``earth_exposure`` is the cosine exposure, and ``earth_ir_exposure`` and
+``albedo_exposure`` are the exposures that the heat model uses.
 
 payload
 ~~~~~~~
