@@ -8,13 +8,15 @@ import pytest
 from pydantic import ValidationError
 
 from conops import QueueDITL, create_ditl
+from conops.common.vector import angular_separation
 from conops.requirements import (
+    ANGLE_NOT_RECORDED,
     BEYOND_THE_TABLE,
     SlewClass,
     SlewTimeRequirement,
     check_requirements,
 )
-from conops.schedulers import PriorityScheduler
+from conops.schedulers import PriorityScheduler, SequentialScheduler
 from conops.simulation.slew import Slew
 from conops.targets import PlanEntry
 from tests.scheduler.planning_scenario import BEGIN, PATCH, T0
@@ -71,7 +73,7 @@ class TestConfiguration:
 
 
 def _entry(
-    config, begin: float, slewtime: float, degrees: float, obsid: int = 1
+    config, begin: float, slewtime: float, degrees: float | None, obsid: int = 1
 ) -> PlanEntry:  # type: ignore[no-untyped-def]
     return PlanEntry(
         config=config,
@@ -80,7 +82,7 @@ def _entry(
         begin=begin,
         end=begin + slewtime + 600.0,
         slewtime=int(slewtime),
-        slewdist=degrees + 5.0,
+        slewdist=(degrees or 0.0) + 5.0,
         great_circle_deg=degrees,
         obsid=obsid,
         exptime=600,
@@ -126,6 +128,67 @@ class TestChecks:
         rows = requirement.summarise(entries)
         assert rows[-1].name == BEYOND_THE_TABLE and rows[-1].slews == 1
         assert check_requirements(config, entries).met
+
+
+class TestUnknownAngle:
+    def test_a_slew_without_an_angle_is_not_put_in_the_smallest_class(self) -> None:
+        config = _config(HOURS)
+        requirement = SlewTimeRequirement(classes=TABLE)
+        config.requirements = [requirement]
+        # 400 s would break the small class if the angle were read as zero.
+        entries = [
+            _entry(config, T0, 200.0, 20.0, 1),
+            _entry(config, T0 + 1000, 400.0, None, 2),
+        ]
+        result = check_requirements(config, entries).result("Slew time")
+        assert result.status == "not evaluated" and result.violations == ()
+        assert result.checked == 1
+        assert "1 of 2 slew(s)" in result.note
+        rows = requirement.summarise(entries)
+        assert [(r.name, r.slews, r.violations) for r in rows] == [
+            ("small", 1, 0),
+            ("large", 0, 0),
+            (ANGLE_NOT_RECORDED, 1, 0),
+        ]
+
+    def test_a_violation_among_the_known_slews_is_still_reported(self) -> None:
+        config = _config(HOURS)
+        config.requirements = [SlewTimeRequirement(classes=TABLE)]
+        entries = [
+            _entry(config, T0, 400.0, 20.0, 1),
+            _entry(config, T0 + 1000, 400.0, None, 2),
+        ]
+        result = check_requirements(config, entries).result("Slew time")
+        assert result.status == "violated" and result.checked == 1
+        assert [v.obsid for v in result.violations] == [1]
+        assert "1 of 2 slew(s)" in result.note
+
+    def test_a_plan_file_without_the_field_loads_as_unknown(self) -> None:
+        config = _config(HOURS)
+        config.requirements = [SlewTimeRequirement(classes=TABLE)]
+        written = _entry(config, T0, 400.0, 150.0).model_dump(mode="json")
+        assert written["great_circle_deg"] == 150.0
+        assert check_requirements(config, [PlanEntry.model_validate(written)]).met
+        del written["great_circle_deg"]
+        legacy = PlanEntry.model_validate(written)
+        assert legacy.great_circle_deg is None
+        assert "great_circle_deg" not in legacy.model_dump(mode="json")
+        result = check_requirements(config, [legacy]).result("Slew time")
+        assert result.status == "not evaluated"
+
+    def test_the_sequential_scheduler_records_the_angle(self) -> None:
+        config = _slewing_config(TABLE)
+        scheduler = SequentialScheduler(config, _targets(config), BEGIN, END)
+        scheduler.schedule()
+        first, *rest = list(scheduler.plan)
+        assert rest
+        # The first slew has no known start.
+        assert first.great_circle_deg is None
+        for previous, entry in zip([first, *rest], rest):
+            assert entry.great_circle_deg == pytest.approx(
+                angular_separation(previous.ra, previous.dec, entry.ra, entry.dec)
+            )
+        assert any(float(e.great_circle_deg) > 1.0 for e in rest)
 
 
 def _slewing_config(table):  # type: ignore[no-untyped-def]

@@ -27,7 +27,10 @@ class TelemetryLimitRequirement(Requirement):
     ``quantity`` is the name of a housekeeping field, such as
     ``battery_level`` or ``recorder_fill_fraction``. For a field that holds a
     mapping of names to values, ``key`` selects the entry.
-    Samples where the quantity is not recorded are not checked.
+    Samples where the quantity is not recorded are not checked. Where the
+    limits apply to samples of a run and none of them records the quantity,
+    as with a subsystem the run did not simulate, the requirement is reported
+    as not evaluated.
 
     Consecutive samples outside the limits make one violation, reported at
     its first sample with the value furthest outside the limit.
@@ -112,6 +115,7 @@ class TelemetryLimitRequirement(Requirement):
         if evidence.housekeeping is None:
             return self.not_evaluated("needs the telemetry of a run")
         checked = 0
+        applicable = 0
         violations: list[RequirementViolation] = []
         # The violation in progress: first time, samples, worst value, its
         # excess and the limit it breaks.
@@ -136,7 +140,9 @@ class TelemetryLimitRequirement(Requirement):
             run = None
 
         for sample in evidence.housekeeping:
-            value = self._value(sample) if self._applies(sample) else None
+            applies = self._applies(sample)
+            applicable += applies
+            value = self._value(sample) if applies else None
             if value is None:
                 close()
                 continue
@@ -153,4 +159,9 @@ class TelemetryLimitRequirement(Requirement):
             else:
                 run = (run[0], run[1] + 1, run[2], run[3], run[4])
         close()
+        if applicable and not checked:
+            return self.not_evaluated(
+                f"{self._label} is not recorded in any of the {applicable} "
+                "sample(s) the limits apply to"
+            )
         return self.result(checked, violations)

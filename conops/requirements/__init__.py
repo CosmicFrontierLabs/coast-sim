@@ -15,10 +15,17 @@ from .base import (
     requirement_kinds,
 )
 from .evaluate import check_requirements
-from .slew import BEYOND_THE_TABLE, SlewClass, SlewClassSummary, SlewTimeRequirement
+from .slew import (
+    ANGLE_NOT_RECORDED,
+    BEYOND_THE_TABLE,
+    SlewClass,
+    SlewClassSummary,
+    SlewTimeRequirement,
+)
 from .telemetry import TelemetryLimitRequirement
 
 __all__ = [
+    "ANGLE_NOT_RECORDED",
     "BEYOND_THE_TABLE",
     "Requirement",
     "RequirementEvidence",

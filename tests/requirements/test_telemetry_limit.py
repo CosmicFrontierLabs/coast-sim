@@ -131,3 +131,41 @@ def test_a_run_is_checked_against_its_limits() -> None:
     ceiling = report.result("Battery ceiling")
     assert ceiling.status == "violated"
     assert ceiling.checked == len(run.telemetry.housekeeping)
+
+
+def test_a_quantity_the_run_never_records_is_not_evaluated() -> None:
+    requirement = TelemetryLimitRequirement(
+        name="Battery", quantity="battery_level", minimum=0.4
+    )
+    result = _check(requirement, _samples([None, None, None]))
+    assert result.status == "not evaluated" and result.checked == 0
+    assert "battery_level is not recorded in any of the 3" in result.note
+    # One recorded sample is enough to evaluate the rest.
+    assert _check(requirement, _samples([None, 0.5, None])).status == "met"
+    # In a mode the run never entered, the limits apply to no sample.
+    in_safe = TelemetryLimitRequirement(
+        name="Battery in safe", quantity="battery_level", minimum=0.4, modes=["SAFE"]
+    )
+    assert _check(in_safe, _samples([None, 0.1])).status == "met"
+    in_science = TelemetryLimitRequirement(
+        name="Battery in science",
+        quantity="battery_level",
+        minimum=0.4,
+        modes=["SCIENCE"],
+    )
+    assert _check(in_science, _samples([0.9, None])).status == "not evaluated"
+
+
+def test_a_run_without_momentum_tracking_does_not_meet_a_momentum_limit() -> None:
+    config = make_config(1)
+    config.requirements = [
+        TelemetryLimitRequirement(
+            name="Stored momentum", quantity="stored_momentum_norm_n_m_s", maximum=0.01
+        )
+    ]
+    run = QueueDITL(config=config, begin=BEGIN, end=BEGIN + timedelta(hours=1))
+    assert run.calc()
+    assert all(s.stored_momentum_norm_n_m_s is None for s in run.telemetry.housekeeping)
+    report = run.check_requirements()
+    assert report.result("Stored momentum").status == "not evaluated"
+    assert not report.met

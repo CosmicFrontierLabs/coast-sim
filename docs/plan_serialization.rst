@@ -317,8 +317,9 @@ Entry Fields
      - float
      - Angular slew distance in degrees.
    * - ``great_circle_deg``
-     - float
-     - Great-circle angle between the pointings the slew joins, in degrees.
+     - float, optional
+     - Great-circle angle between the pointings the slew joins, in degrees. Omitted where it
+       was not recorded, and read as unknown from a file that omits it.
    * - ``ss_min``
      - float
      - Minimum Sun-spacecraft separation angle encountered (degrees).

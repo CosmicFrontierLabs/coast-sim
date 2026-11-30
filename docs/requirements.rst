@@ -118,10 +118,19 @@ Each plan entry records the great-circle angle of its slew
 is longer when the slew also changes the roll. The requirement uses the
 great-circle angle, because that is how slew requirements are written.
 
+An entry has no angle (``great_circle_deg`` is None) where none was recorded:
+in a plan file written before entries recorded one, and for the first slew of a
+:class:`~conops.schedulers.SequentialScheduler` plan, which has no known
+starting attitude. Such a slew cannot be put in a class. Where a plan has such
+slews and the others show no violation, the requirement has the status
+``"not evaluated"`` and the result's ``note`` gives how many slews have no
+angle. A violation among the others is still reported, with the same note.
+
 ``slew_class_summary()`` on the simulation object returns one
 :class:`~conops.requirements.slew.SlewClassSummary` per class, with the number
-of slews, the longest and the number over the allowance. ``print_statistics()``
-prints it as a table.
+of slews, the longest and the number over the allowance, then a row for slews
+wider than the widest class and a row for slews with no angle recorded, where
+there are any. ``print_statistics()`` prints it as a table.
 
 Telemetry limits
 ----------------
@@ -138,7 +147,10 @@ within limits at every step of a run.
 * ``modes`` (list[str], optional): The ACS modes, by name, in which the limits apply. Default: every mode
 
 At least one of ``minimum`` and ``maximum`` is required. Samples where the
-quantity is not recorded are not checked. Consecutive samples outside the limits
+quantity is not recorded are not checked. Where the limits apply to samples of
+the run and none of them records the quantity, as with ``stored_momentum_norm_n_m_s``
+in a run without momentum tracking, the requirement has the status
+``"not evaluated"`` instead of ``"met"``. Consecutive samples outside the limits
 are reported as one violation, at the time of its first sample and with the
 value furthest outside the limit.
 

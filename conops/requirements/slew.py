@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 BEYOND_THE_TABLE = "beyond the table"
 """The class of a slew wider than the widest class."""
 
+ANGLE_NOT_RECORDED = "angle not recorded"
+"""The class of a slew whose plan entry has no great-circle angle."""
+
 _ANGLE_TOLERANCE_DEG = 1e-9
 
 
@@ -52,9 +55,9 @@ class SlewClassSummary(BaseModel):
 
     name: str
     max_great_circle_deg: float | None
-    """The class's widest slew; None beyond the table."""
+    """The class's widest slew; None for a row that is not a class."""
     max_seconds: float | None
-    """The class's allowance; None beyond the table."""
+    """The class's allowance; None for a row that is not a class."""
     slews: int
     longest_seconds: float
     """The longest slew of the class, settled."""
@@ -71,6 +74,11 @@ class SlewTimeRequirement(Requirement):
     A slew belongs to the narrowest class wide enough for its great-circle
     angle. A slew wider than the widest class belongs to none and is not
     checked.
+
+    A slew whose entry has no great-circle angle, as in a plan written before
+    entries recorded one, cannot be put in a class. Where there are such slews
+    and the others show no violation, the requirement is reported as not
+    evaluated.
     """
 
     kind: ClassVar[str] = "slew_time"
@@ -106,7 +114,11 @@ class SlewTimeRequirement(Requirement):
     def evaluate(self, evidence: RequirementEvidence) -> RequirementResult:
         slews = _slews(evidence.entries)
         violations = []
+        unknown = 0
         for entry in slews:
+            if entry.great_circle_deg is None:
+                unknown += 1
+                continue
             angle = float(entry.great_circle_deg)
             seconds = float(entry.slewtime)
             slew_class = self.slew_class(angle)
@@ -125,15 +137,27 @@ class SlewTimeRequirement(Requirement):
                     limit=slew_class.max_seconds,
                 )
             )
-        return self.result(len(slews), violations)
+        note = (
+            f"{unknown} of {len(slews)} slew(s) have no great-circle angle recorded"
+            if unknown
+            else ""
+        )
+        if unknown and not violations:
+            return self.not_evaluated(note, checked=len(slews) - unknown)
+        return self.result(len(slews) - unknown, violations, note=note)
 
     def summarise(self, entries: Iterable[PlanEntry]) -> list[SlewClassSummary]:
         """One row per class, in ascending angle, with the slews of the class,
         the longest of them and how many broke the allowance; a last row for
-        slews wider than the widest class, where there are any."""
+        slews wider than the widest class and a row for slews with no
+        great-circle angle recorded, where there are any."""
         by_class: dict[str, list[PlanEntry]] = {c.name: [] for c in self.classes}
         beyond: list[PlanEntry] = []
+        unknown: list[PlanEntry] = []
         for entry in _slews(entries):
+            if entry.great_circle_deg is None:
+                unknown.append(entry)
+                continue
             slew_class = self.slew_class(float(entry.great_circle_deg))
             if slew_class is None:
                 beyond.append(entry)
@@ -160,6 +184,17 @@ class SlewTimeRequirement(Requirement):
                     max_seconds=None,
                     slews=len(beyond),
                     longest_seconds=max(float(e.slewtime) for e in beyond),
+                    violations=0,
+                )
+            )
+        if unknown:
+            rows.append(
+                SlewClassSummary(
+                    name=ANGLE_NOT_RECORDED,
+                    max_great_circle_deg=None,
+                    max_seconds=None,
+                    slews=len(unknown),
+                    longest_seconds=max(float(e.slewtime) for e in unknown),
                     violations=0,
                 )
             )

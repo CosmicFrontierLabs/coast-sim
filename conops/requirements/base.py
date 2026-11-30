@@ -88,7 +88,8 @@ class RequirementResult(BaseModel):
     evaluated: bool = True
     """False where the evidence the requirement needs was absent."""
     note: str = ""
-    """Why the requirement was not evaluated."""
+    """Why the requirement was not evaluated, or what an evaluation left
+    unchecked."""
     checked: int = 0
     """How many items, such as slews or telemetry samples, were examined."""
     violations: tuple[RequirementViolation, ...] = ()
@@ -248,25 +249,33 @@ class Requirement(ConfigModel):
         )
 
     def result(
-        self, checked: int, violations: Sequence[RequirementViolation]
+        self,
+        checked: int,
+        violations: Sequence[RequirementViolation],
+        *,
+        note: str = "",
     ) -> RequirementResult:
-        """The result of an evaluation that examined ``checked`` items."""
+        """The result of an evaluation that examined ``checked`` items;
+        ``note`` says what it left unchecked."""
         return RequirementResult(
             requirement=self.name,
             kind=self.kind,
             description=self.description,
+            note=note,
             checked=checked,
             violations=tuple(violations),
         )
 
-    def not_evaluated(self, note: str) -> RequirementResult:
-        """The result where the evidence the requirement needs is absent."""
+    def not_evaluated(self, note: str, *, checked: int = 0) -> RequirementResult:
+        """The result where the evidence the requirement needs is absent, in
+        whole or, with ``checked`` items examined, in part."""
         return RequirementResult(
             requirement=self.name,
             kind=self.kind,
             description=self.description,
             evaluated=False,
             note=note,
+            checked=checked,
         )
 
 
