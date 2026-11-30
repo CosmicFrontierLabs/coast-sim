@@ -10,15 +10,17 @@ This module mirrors the star tracker pattern for body-mounted radiators:
 from __future__ import annotations
 
 from functools import cached_property
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
 import rust_ephem
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from rust_ephem.constraints import ConstraintConfig
 
 from ..common import dtutcfromtimestamp, scbodyvector
+from ..common.ephemeris import position_vectors
+from ..common.geodesy import MEAN_EARTH_RADIUS_KM
 from ..common.numerics import UNIT_MAGNITUDE_TOLERANCE
 from ..common.vector import normal_to_boresight_offset_euler_deg, radec2vec
 from ._base import ConfigModel
@@ -95,6 +97,25 @@ class Radiator(ConfigModel):
     )
     sun_loading_factor: float = Field(default=0.7, ge=0.0)
     earth_loading_factor: float = Field(default=0.3, ge=0.0)
+    earth_flux_model: Literal["uniform", "view_factor"] = Field(
+        default="uniform",
+        description=(
+            "How the Earth loads the radiator. 'uniform': earth_ir_flux_w_per_m2 "
+            "at any distance, absorbed with ``absorptivity``. 'view_factor': the "
+            "Earth's infrared flux and reflected sunlight are scaled by "
+            "(Earth radius / distance from Earth's centre) squared, and the "
+            "infrared flux is absorbed with ``emissivity``"
+        ),
+    )
+    earth_albedo: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Fraction of sunlight the Earth reflects onto the radiator, absorbed "
+            "with ``absorptivity``. Requires earth_flux_model='view_factor'"
+        ),
+    )
 
     hard_constraint: Constraint | None = None
 
@@ -115,9 +136,20 @@ class Radiator(ConfigModel):
         ),
     )
 
+    @model_validator(mode="after")
+    def _albedo_needs_the_view_factor_model(self) -> Radiator:
+        if self.earth_albedo > 0.0 and self.earth_flux_model != "view_factor":
+            raise ValueError("earth_albedo needs earth_flux_model='view_factor'")
+        return self
+
     @property
     def area_m2(self) -> float:
         return self.width_m * self.height_m
+
+    @property
+    def radiating_area_m2(self) -> float:
+        """The panel area scaled by ``efficiency``."""
+        return self.area_m2 * self.efficiency
 
     def set_ephem(self, ephem: rust_ephem.Ephemeris) -> None:
         if self.hard_constraint is not None:
@@ -268,15 +300,67 @@ class Radiator(ConfigModel):
         )
         return self._dot_exposure(sun_unit, earth_unit, in_eclipse, occluder_geometries)
 
-    def heat_dissipation_w(self, sun_exposure: float, earth_exposure: float) -> float:
+    def earth_loads(
+        self, earth_exposure: float, earth_radius_ratio: float, subsolar_cosine: float
+    ) -> tuple[float, float]:
+        """The Earth infrared and albedo exposures for a geometric exposure.
+
+        ``earth_radius_ratio`` is the Earth's radius over the distance from
+        its centre, and ``subsolar_cosine`` the cosine of the angle at the
+        Earth's centre between the spacecraft and the Sun. With the uniform
+        model the infrared exposure is the geometric exposure and there is
+        no albedo. With the view-factor model both are scaled by the ratio
+        squared, the view factor of a small plate to a distant sphere, and
+        the albedo also by the sunlit fraction of the Earth below the
+        spacecraft, ``max(0, subsolar_cosine)``.
+        """
+        if self.earth_flux_model == "uniform":
+            return earth_exposure, 0.0
+        view = earth_exposure * earth_radius_ratio**2
+        return view, view * max(0.0, subsolar_cosine)
+
+    def absorbed_power_w(
+        self, sun_exposure: float, earth_exposure: float, albedo_exposure: float = 0.0
+    ) -> float:
+        """External radiative power the radiator absorbs, in watts.
+
+        ``earth_exposure`` and ``albedo_exposure`` are those of
+        :meth:`earth_loads`.
+        """
+        infrared_absorptivity = (
+            self.emissivity
+            if self.earth_flux_model == "view_factor"
+            else self.absorptivity
+        )
+        return self.radiating_area_m2 * (
+            self.absorptivity
+            * self.solar_constant_w_per_m2
+            * (
+                self.sun_loading_factor * sun_exposure
+                + self.earth_albedo * self.earth_loading_factor * albedo_exposure
+            )
+            + infrared_absorptivity
+            * self.earth_ir_flux_w_per_m2
+            * self.earth_loading_factor
+            * earth_exposure
+        )
+
+    def heat_dissipation_w(
+        self,
+        sun_exposure: float,
+        earth_exposure: float,
+        *,
+        albedo_exposure: float = 0.0,
+    ) -> float:
         """Compute net radiator heat flow in Watts.
 
         Positive values indicate net heat rejection (dumping heat).
         Negative values indicate net absorption from external fluxes.
+        ``earth_exposure`` and ``albedo_exposure`` are those of
+        :meth:`earth_loads`.
         """
-        absorbed_flux_w_per_m2 = self.absorptivity * (
-            self.solar_constant_w_per_m2 * self.sun_loading_factor * sun_exposure
-            + self.earth_ir_flux_w_per_m2 * self.earth_loading_factor * earth_exposure
+        absorbed_w = self.absorbed_power_w(
+            sun_exposure, earth_exposure, albedo_exposure
         )
 
         emitted_flux_w_per_m2 = (
@@ -284,15 +368,12 @@ class Radiator(ConfigModel):
             * STEFAN_BOLTZMANN_W_PER_M2_K4
             * (self.radiator_temperature_k**4 - self.sink_temperature_k**4)
         )
-
         # Keep legacy calibration lever by capping emitted flux.
         emitted_flux_w_per_m2 = min(
             emitted_flux_w_per_m2,
             self.dissipation_coefficient_w_per_m2,
         )
-
-        net_flux_w_per_m2 = emitted_flux_w_per_m2 - absorbed_flux_w_per_m2
-        return self.area_m2 * self.efficiency * net_flux_w_per_m2
+        return self.radiating_area_m2 * emitted_flux_w_per_m2 - absorbed_w
 
 
 class RadiatorConfiguration(ConfigModel):
@@ -427,6 +508,18 @@ class RadiatorConfiguration(ConfigModel):
             )
         )
 
+        # The Earth's apparent size and sunlit fraction, for the radiators
+        # whose Earth load depends on them.
+        earth_radius_ratio = 1.0
+        subsolar_cosine = 0.0
+        if any(rad.earth_flux_model == "view_factor" for rad in self.radiators):
+            distance_km = float(np.linalg.norm(position_vectors(ephem, "gcrs")[idx]))
+            earth_radius_ratio = min(1.0, MEAN_EARTH_RADIUS_KM / distance_km)
+            if sun_unit is not None and earth_unit is not None:
+                # The spacecraft is opposite the Earth's direction, and the
+                # Sun's direction is the same from the Earth's centre.
+                subsolar_cosine = -float(np.dot(earth_unit, sun_unit))
+
         area_total = sum(rad.area_m2 for rad in self.radiators)
         if area_total <= 0:
             area_total = 1.0
@@ -449,7 +542,12 @@ class RadiatorConfiguration(ConfigModel):
             sun_exp, earth_exp = rad._dot_exposure(
                 sun_unit, earth_unit, in_eclipse, occluders or None
             )
-            heat_w = rad.heat_dissipation_w(sun_exp, earth_exp)
+            earth_ir_exp, albedo_exp = rad.earth_loads(
+                earth_exp, earth_radius_ratio, subsolar_cosine
+            )
+            heat_w = rad.heat_dissipation_w(
+                sun_exp, earth_ir_exp, albedo_exposure=albedo_exp
+            )
 
             sun_weighted += sun_exp * rad.area_m2
             earth_weighted += earth_exp * rad.area_m2
@@ -462,6 +560,8 @@ class RadiatorConfiguration(ConfigModel):
                     "area_m2": rad.area_m2,
                     "sun_exposure": sun_exp,
                     "earth_exposure": earth_exp,
+                    "earth_ir_exposure": earth_ir_exp,
+                    "albedo_exposure": albedo_exp,
                     "heat_dissipation_w": heat_w,
                     "hard_violation": rad.in_hard_constraint(
                         ra_deg, dec_deg, utime, roll_deg
