@@ -1615,7 +1615,21 @@ class PriorityScheduler:
                 "step_size": self.ctx.step_size,
             },
         )
+        self._log_requirements(self.plan)
         return self.plan
+
+    def _log_requirements(self, plan: Plan) -> None:
+        """Log each violation of the mission's requirements that the plan
+        alone shows, such as a slew over its class's time. The plan is not
+        changed."""
+        from ..requirements import check_requirements
+
+        for violation in check_requirements(self.config, list(plan)).violations:
+            self._log(
+                violation.utime,
+                f"Requirement {violation.requirement}: {violation}",
+                violation.obsid,
+            )
 
     def _place_requests(self, requests: Sequence[_Request]) -> None:
         """Place snapshots of the highest-ranked request at their earliest fit.
@@ -2519,6 +2533,7 @@ class PriorityScheduler:
             entry.slewtime = int(slew.slewtime)
             entry.slew_rate_fraction = float(slew.rate_fraction)
             entry.slewdist = float(slew.slewdist)
+            entry.great_circle_deg = float(slew.great_circle_deg)
         if block.activity is not None:
             # A zero-length connection follows the settled hold's start.
             if slew.slewtime == 0:
@@ -4015,6 +4030,9 @@ class PriorityScheduler:
                 begin=begin,
                 slewtime=int(slewtime),
                 slewdist=float(step_slew.slewdist) if step_slew is not None else 0.0,
+                great_circle_deg=(
+                    float(step_slew.great_circle_deg) if step_slew is not None else 0.0
+                ),
                 end=end,
                 collection_begin=step_begin,
                 collection_end=step_end,
@@ -4055,6 +4073,7 @@ class PriorityScheduler:
             begin=float(slew.slewstart),
             slewtime=int(slew.slewtime),
             slewdist=float(slew.slewdist),
+            great_circle_deg=float(slew.great_circle_deg),
             end=steps[-1].end,
             collection_begin=collection_begin,
             collection_end=steps[-1].collection_end,
@@ -4102,6 +4121,7 @@ class PriorityScheduler:
             begin=float(slew.slewstart),
             slewtime=int(slew.slewtime),
             slewdist=float(slew.slewdist),
+            great_circle_deg=float(slew.great_circle_deg),
             end=end,
             collection_begin=collection_begin,
             collection_end=collection_end,
@@ -4441,6 +4461,7 @@ class PriorityScheduler:
             begin=float(slew.slewstart),
             slewtime=int(slew.slewtime),
             slewdist=float(slew.slewdist),
+            great_circle_deg=float(slew.great_circle_deg),
             end=hold_end,
             obsid=self._next_charge_obsid,
             obstype=ObsType.CHARGE,

@@ -4,10 +4,11 @@ from collections.abc import Mapping
 from functools import cached_property
 
 import yaml
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SerializeAsAny, field_validator, model_validator
 from rust_ephem.constraints import ConstraintConfig
 
 from ..common.enums import ACSMode
+from ..requirements.base import Requirement, parse_requirement
 from ._base import ConfigModel
 from .battery import Battery
 from .constraint import AttitudeConstraintScope, Constraint, DefaultConstraint
@@ -200,6 +201,33 @@ class MissionConfig(ConfigModel):
             "observe: queue dispatch, one plan, or rolling replanning"
         ),
     )
+
+    requirements: list[SerializeAsAny[Requirement]] = Field(
+        default_factory=list,
+        description=(
+            "Mission requirements checked against a plan and a run, such as slew "
+            "times and telemetry limits. They are checks, not constraints: a "
+            "scheduler does not change a plan to meet one"
+        ),
+    )
+
+    @field_validator("requirements", mode="before")
+    @classmethod
+    def _requirements_by_kind(cls, value: object) -> object:
+        if not isinstance(value, (list, tuple)):
+            return value
+        return [parse_requirement(item) for item in value]
+
+    @field_validator("requirements")
+    @classmethod
+    def _requirement_names_are_unique(
+        cls, value: list[Requirement]
+    ) -> list[Requirement]:
+        names = [requirement.name for requirement in value]
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        if repeated:
+            raise ValueError(f"requirement names must be unique; repeated: {repeated}")
+        return value
 
     @model_validator(mode="after")
     def _one_storage_model(self) -> MissionConfig:

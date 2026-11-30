@@ -30,6 +30,7 @@ optimize observation schedules, and validate operational constraints before laun
    target_of_opportunity
    planning
    plan_serialization
+   requirements
    api/modules
    contributing
    README

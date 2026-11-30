@@ -341,6 +341,10 @@ class SequentialScheduler:
         entry.spacecraft_attitude = target.spacecraft_attitude
         entry.begin = begin
         entry.slewtime = int(selection.slewtime)
+        # The first slew has no known start, so its angle stays unknown.
+        entry.great_circle_deg = (
+            getattr(target, "great_circle_deg", None) if len(self.plan) else None
+        )
         # Exposure is the time after the slew, capped at what the target still needs.
         entry.end = min(
             begin + selection.clear_seconds,
