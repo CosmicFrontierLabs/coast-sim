@@ -2004,6 +2004,11 @@ one after another: the targets of one redshift bin or one field. Each
   by a target outside the group follows it anyway; the priority-first placement, which
   seeds the local-search and CP-SAT planners, goes on with the group once it has placed
   one of its targets. With the weight at 0 dispatch does not prefer them.
+* ``consecutive`` (bool, default ``False``): whether the group's targets are observed
+  in the order of ``members``, each completed before the next begins, with no science
+  of any other target between the group's first observation and its last. Ground
+  contacts, charging, thruster dumps and other scheduled activities may fall between
+  two of its observations. See the consecutive groups section of :doc:`planning`.
 
 .. code-block:: python
 
