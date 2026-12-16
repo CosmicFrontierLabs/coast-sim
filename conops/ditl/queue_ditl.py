@@ -3201,6 +3201,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 self.config.solar_panel,
                 observing_constraint_of(self.ppt, self.constraint),
                 drive_state=self.acs.solar_array_drive_state,
+                max_roll_from_optimum=(
+                    self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
+                ),
             )
             roll_offset_deg = (instrument_roll - nominal_roll + 180.0) % 360.0 - 180.0
         else:
@@ -5524,6 +5527,7 @@ class QueueDITL(DITLMixin, DITLStats):
         if cached is not None:
             return cached
 
+        band = self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
         roll = (
             optimum_instrument_roll(
                 target.ra,
@@ -5534,6 +5538,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 self.config.solar_panel,
                 constraint,
                 drive_state=self.acs.solar_array_drive_state,
+                max_roll_from_optimum=band,
             )
             if telescope is not None
             else optimum_body_roll(
@@ -5544,6 +5549,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 self.config.solar_panel,
                 constraint,
                 drive_state=self.acs.solar_array_drive_state,
+                max_roll_from_optimum=band,
             )
         )
         self._ppt_optimum_roll_cache[key] = roll

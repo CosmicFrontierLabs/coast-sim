@@ -293,3 +293,84 @@ class TestMountedRoll:
         )
         assert roll != unguarded
         assert not constraint.in_explicit_science(ra, dec, UTIME, target_roll=roll)
+
+
+class TestPowerOptimumBand:
+    """``max_roll_from_optimum`` is measured from the power-optimal roll: a
+    constraint moves the roll no further than that from it."""
+
+    def test_body_roll_stays_within_the_band(self, example_ephem: TLEEphemeris) -> None:
+        ephem = example_ephem
+        ra, dec = _sun_north(ephem)
+        constraint = _constraint(
+            ephem, BodyConstraint(body="Sun", fov_polygon=WEST_PATCH)
+        )
+        # The nearest clear roll is 15 degrees from the optimum of 90.
+        free = optimum_body_roll(ra, dec, UTIME, ephem, _side_panel(), constraint)
+        assert abs(free - 90.0) == pytest.approx(15.0, abs=1.0)
+        wide = optimum_body_roll(
+            ra, dec, UTIME, ephem, _side_panel(), constraint, max_roll_from_optimum=20.0
+        )
+        assert wide == free
+        # No clear roll within 5 degrees: the optimum, where the attitude
+        # check reports the constraint.
+        narrow = optimum_body_roll(
+            ra, dec, UTIME, ephem, _side_panel(), constraint, max_roll_from_optimum=5.0
+        )
+        assert narrow == pytest.approx(90.0)
+        assert constraint.in_explicit_science(ra, dec, UTIME, target_roll=narrow)
+
+    def test_mounted_roll_stays_within_the_band(
+        self, example_ephem: TLEEphemeris
+    ) -> None:
+        """A telescope 4 degrees off the spacecraft axis and a target 120
+        degrees from the Sun: at the power-optimal roll the spacecraft axis
+        is 124 degrees from the Sun, past a safety limit of 122, and the
+        nearest roll that clears it is 59 degrees away."""
+        ephem = example_ephem
+        tilt = np.radians(4.0)
+        telescope = Telescope(boresight=(np.cos(tilt), np.sin(tilt), 0.0))
+        sun_ra, sun_dec = float(ephem.sun_ra_deg[0]), float(ephem.sun_dec_deg[0])
+        ra, dec = sun_ra, sun_dec + 120.0
+        if dec > 90.0:
+            ra, dec = (sun_ra + 180.0) % 360.0, 180.0 - dec
+        constraint = Constraint(
+            safety_constraint=rust_ephem.SunConstraint(min_angle=0.0, max_angle=122.0)
+        )
+        constraint.ephem = ephem
+        power = optimum_instrument_roll(ra, dec, UTIME, ephem, telescope, _side_panel())
+        free = optimum_instrument_roll(
+            ra, dec, UTIME, ephem, telescope, _side_panel(), constraint
+        )
+        away = abs((free - power + 180.0) % 360.0 - 180.0)
+        assert away > 45.0
+        banded = optimum_instrument_roll(
+            ra,
+            dec,
+            UTIME,
+            ephem,
+            telescope,
+            _side_panel(),
+            constraint,
+            max_roll_from_optimum=15.0,
+        )
+        assert banded == power
+        reaching = optimum_instrument_roll(
+            ra,
+            dec,
+            UTIME,
+            ephem,
+            telescope,
+            _side_panel(),
+            constraint,
+            max_roll_from_optimum=away + 1.0,
+        )
+        assert reaching == free
+
+    def test_a_negative_band_is_refused(self, example_ephem: TLEEphemeris) -> None:
+        ephem = example_ephem
+        ra, dec = _sun_north(ephem)
+        with pytest.raises(ValueError, match="non-negative"):
+            optimum_body_roll(
+                ra, dec, UTIME, ephem, _side_panel(), max_roll_from_optimum=-1.0
+            )

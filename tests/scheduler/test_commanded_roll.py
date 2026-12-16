@@ -133,6 +133,48 @@ class TestPlanning:
         )
 
 
+class TestBandFromThePowerOptimum:
+    """The planner and dispatch both give the roll search the ACS band, so a
+    constraint moves the roll no further than the band from the
+    power-optimal roll."""
+
+    def test_the_context_passes_the_band(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from conops.schedulers import context as context_module
+
+        config = _config(HOURS)
+        config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg = 15.0
+        seen: list[object] = []
+        real = context_module.optimum_roll
+
+        def spy(*args: object, **kwargs: object) -> float:
+            seen.append(kwargs.get("max_roll_from_optimum"))
+            return real(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(context_module, "optimum_roll", spy)
+        ctx = SchedulingContext(config, BEGIN, END, step_size=STEP)
+        ctx.optimum_roll(_target_with(config), T0)
+        assert seen == [15.0]
+
+    def test_dispatch_passes_the_band(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from conops.ditl import queue_ditl as queue_module
+
+        config = _config(1)
+        config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg = 15.0
+        ditl = create_ditl(config, [], BEGIN, BEGIN + timedelta(hours=1))
+        assert isinstance(ditl, QueueDITL)
+        seen: list[object] = []
+        for name in ("optimum_body_roll", "optimum_instrument_roll"):
+            real = getattr(queue_module, name)
+
+            def spy(*args: object, _real: object = real, **kwargs: object) -> float:
+                seen.append(kwargs.get("max_roll_from_optimum"))
+                return _real(*args, **kwargs)  # type: ignore[operator,no-any-return]
+
+            monkeypatch.setattr(queue_module, name, spy)
+        ditl._power_optimal_roll(_target_with(config), T0)
+        assert seen == [15.0]
+
+
 class TestDispatch:
     def test_the_queue_adds_a_target_with_its_roll_request(self) -> None:
         config = _config(1)

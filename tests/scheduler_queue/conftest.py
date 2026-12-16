@@ -134,6 +134,7 @@ def mock_config() -> Mock:
     config.spacecraft_bus.radiators = Mock()
     config.spacecraft_bus.radiators.num_radiators = Mock(return_value=0)
     config.spacecraft_bus.attitude_control = Mock()
+    config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg = None
     config.spacecraft_bus.attitude_control.__class__ = AttitudeControlSystem
     config.spacecraft_bus.attitude_control.predict_slew = Mock(
         return_value=(10.0, [])

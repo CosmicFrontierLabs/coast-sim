@@ -227,6 +227,12 @@ constraints allow it, and the plan entry's ``roll`` records it. The ACS's
 error, and a target whose absolute roll is beyond it at a time is not selected or
 placed then, but may be later as the optimal roll moves.
 
+The same limit bounds the roll chosen for a target that asks for none. Where a
+constraint excludes the power-optimal roll, the nearest-in-power roll that clears it
+is taken only from rolls within ``max_roll_from_optimum_deg`` of the power-optimal
+roll. Where no roll that close clears the constraint, the target is not observed at
+that time. A requested offset is added to the roll chosen this way.
+
 Execute the plan with the same configuration, ephemeris, horizon and step size it
 was built with. The plan can also be saved and loaded (see :doc:`plan_serialization`)
 before execution.
