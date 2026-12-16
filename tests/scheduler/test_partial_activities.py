@@ -78,7 +78,11 @@ class TestPartialRun:
         ditl._add_activity_data = Mock(wraps=ditl._add_activity_data)
         assert ditl.calc()
         [entry] = activity_entries(ditl.plan)
-        assert (float(entry.begin), float(entry.end)) == (
+        # The entry begins with the slew to its hold attitude, where it has
+        # one: whole steps before the hold.
+        step = float(ditl.step_size)
+        ingress = -(-float(entry.slewtime) // step) * step
+        assert (float(entry.begin) + ingress, float(entry.end)) == (
             T0 + max(2, hold_begin) * HOUR,
             T0 + min(3, hold_end) * HOUR,
         )

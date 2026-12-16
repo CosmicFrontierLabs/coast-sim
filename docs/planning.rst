@@ -254,7 +254,20 @@ How a plan is built
    before it, the activity holds the attitude the plan starts from, or the one the
    fixed block before it leaves; where that cannot be held through the activity and
    the idle time after it, the activity slews to the safe idle attitude of its start,
-   the one the simulation holds before its first command. An activity overlapping
+   the one the simulation holds before its first command. An activity holds the
+   preceding science's attitude only where it begins within the time of the longest
+   slew after that science ends. Where more idle time than that lies between them,
+   the planners hold the activity at a safe hold attitude instead and slew to it
+   from the science before: the first of the idle hold candidates that can be held,
+   idle and in the activity's mode, through the activity. Without this, several
+   activities in a row with idle time between them would hold one target's attitude
+   for all the hours they span, and science placed hours earlier would decide whether
+   the block after them can be reached. An activity after another fixed block still
+   holds what that block holds, and a thruster dump holds the attitude the
+   spacecraft is at. Dispatch does the same as it runs: an activity or dump whose
+   inherited attitude cannot be held through it slews to an idle hold candidate that
+   can, where one is reached within its start window, and otherwise holds the
+   attitude it has. An activity overlapping
    a planning horizon is reserved for its intersection with that horizon, including
    when already underway. A maintenance window, a calibration that needs the
    spacecraft still or an engineering block is an activity; ``DITL`` commands the
@@ -465,6 +478,34 @@ How a plan is built
 Requests left with at least ``ss_min`` of exposure unplanned are listed in
 ``scheduler.unplaced``. Every placement and rejection is logged to ``scheduler.log``.
 The input targets are not modified.
+
+**Leaving an attitude that cannot be held.** An observation can run until its target
+sets. Where the limit that sets the target is also a safety limit, such as an
+Earth-limb keep-out in the hardware-safety scope, the attitude the observation leaves
+cannot be held in ``IDLE`` a step later. Dispatch slews away from such an attitude
+during the run. A plan has to include that slew, or the run would idle into the
+keep-out and enter safe mode, and the planner could place nothing later: the
+spacecraft could neither stay until a later slew nor wait at the next target's
+attitude before that target is visible. The planners do two things:
+
+* A snapshot that nothing follows ends one longest slew before its attitude can
+  no longer be held in ``IDLE``, where that is within one longest slew of its end.
+  This leaves time to slew away. A snapshot whose attitude can be held that long is
+  not shortened.
+* After an entry whose attitude cannot be held until the horizon ends, the plan
+  reserves an entry named ``Safe attitude hold``: a slew to an attitude that can
+  be held, and a hold of one step there. The spacecraft stays at that attitude
+  afterwards, so the next entry is reached from it. The planner chooses, among
+  the idle hold candidates dispatch uses, the pointing that can be held longest
+  over the next three hours and is reached by a clear slew. Where that attitude
+  cannot be held to the end of the horizon either, another hold follows it.
+
+The priority-first scheduler tries a request again from such a hold where nothing
+could follow the last entry, so a target that sets is observed again when it next
+rises. Every planner ends its plan with such a hold where the last entry's attitude
+cannot be held. No hold is added, and no snapshot shortened, where the attitude can
+be held, so a mission with no safety limit that crosses the sky gets the same plans
+as before.
 
 **Planning faster when many requests cannot fit.** Most planning time in a crowded
 horizon goes to requests that end up unplaced: a snapshot fits a gap, but the activity
