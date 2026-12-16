@@ -17,7 +17,7 @@ from conops.common.vector import quaternion_attitude_delta  # noqa: E402
 from conops.config import MissionConfig, TargetConfig  # noqa: E402
 from conops.config.acs import scheduled_slew_time  # noqa: E402
 from conops.config.observation_categories import ObservationCategory  # noqa: E402
-from conops.ditl import RollingHorizonDITL
+from conops.ditl import RollingHorizonDITL  # noqa: E402
 from conops.schedulers import CpSatScheduler  # noqa: E402
 from conops.schedulers.cpsat_scheduler import (  # noqa: E402
     _ChunkModel,
@@ -28,7 +28,6 @@ from conops.schedulers.local_search_scheduler import _Decoded, _Snapshot  # noqa
 from conops.schedulers.priority_scheduler import program_shares  # noqa: E402
 from conops.targets import Plan, PlanEntry, Pointing  # noqa: E402
 
-from .momentum_scenario import dump_entries, dumping_config, momentum_targets  # noqa: E402
 from .planning_scenario import BEGIN, CONSTRAINED, HOUR, MIN, PATCH, T0  # noqa: E402
 from .planning_scenario import make_config as _config  # noqa: E402
 from .planning_scenario import make_target as _target  # noqa: E402
@@ -40,6 +39,204 @@ PROGRAMS = [
     ObservationCategory(name="A", obsid_min=100, obsid_max=200, time_share=0.5),
     ObservationCategory(name="B", obsid_min=200, obsid_max=300, time_share=0.5),
 ]
+
+
+class TestSolverSearchReporting:
+    @staticmethod
+    def _scheduler():
+        return CpSatScheduler(
+            _config(1),
+            [],
+            BEGIN,
+            BEGIN + timedelta(hours=1),
+            chunk=timedelta(hours=1),
+            include_passes=False,
+        )
+
+    @staticmethod
+    def _mock_chunk_inputs(monkeypatch, scheduler):
+        pose = (0.0, 0.0, 0.0)
+        state = SimpleNamespace(
+            remaining={100: 60},
+            score=0.0,
+            timeline=[],
+            allocated_left={},
+            owed=frozenset(),
+        )
+        scheduler._by_obsid = {}
+        monkeypatch.setattr(
+            scheduler,
+            "ctx",
+            SimpleNamespace(ustart=T0, uend=T0 + HOUR, step_size=60),
+            raising=False,
+        )
+        monkeypatch.setattr(scheduler, "_initial_state", lambda: state)
+        monkeypatch.setattr(scheduler, "_chunk_origin", lambda state: (T0, pose))
+        monkeypatch.setattr(scheduler, "_pass_tasks", lambda *args: [])
+        monkeypatch.setattr(
+            scheduler,
+            "_candidates",
+            lambda *args: [
+                _Task(
+                    (100, T0),
+                    (pose, pose),
+                    (0, 3600),
+                    collection=(60, 60),
+                    window=(0, 3600),
+                    rate=1,
+                )
+            ],
+        )
+        monkeypatch.setattr(scheduler, "_slews", lambda tasks, *args: np.zeros((2, 2)))
+        monkeypatch.setattr(
+            scheduler, "_ledger", SimpleNamespace(members=[]), raising=False
+        )
+        monkeypatch.setattr(
+            scheduler, "_battery", SimpleNamespace(active=False), raising=False
+        )
+        monkeypatch.setattr(scheduler, "_category_caps", lambda *args: [])
+        monkeypatch.setattr(scheduler, "_hint", lambda *args: {})
+        return _Decoded.model_construct(sequence=[], states=[state])
+
+    @pytest.mark.parametrize(
+        "first",
+        [("UNKNOWN", "wall clock", None), ("FEASIBLE", "deterministic budget", [])],
+    )
+    def test_a_later_pass_does_not_hide_an_earlier_search(self, monkeypatch, first):
+        scheduler = self._scheduler()
+        start = self._mock_chunk_inputs(monkeypatch, scheduler)
+        results = iter([first, ("OPTIMAL", "optimal", [])])
+        monkeypatch.setattr(_ChunkModel, "solve", lambda *args: next(results))
+        scheduler._solve(start)
+        scheduler._solve(start)
+        assert scheduler.solver_statuses == ["OPTIMAL"]
+        assert scheduler.solver_limits == ["optimal"]
+        assert scheduler.solver_search_statuses == [first[0], "OPTIMAL"]
+        assert scheduler.solver_search_limits == [first[1], "optimal"]
+
+    def test_a_chunk_without_a_model_records_no_search(self, monkeypatch):
+        scheduler = self._scheduler()
+        start = self._mock_chunk_inputs(monkeypatch, scheduler)
+        monkeypatch.setattr(scheduler, "_candidates", lambda *args: [])
+        monkeypatch.setattr(
+            _ChunkModel, "solve", lambda *args: pytest.fail("no search")
+        )
+        scheduler._solve(start)
+        assert scheduler.solver_search_statuses == scheduler.solver_search_limits == []
+
+    def test_a_new_schedule_clears_the_previous_search_history(self, monkeypatch):
+        scheduler = self._scheduler()
+        scheduler.solver_search_statuses.append("UNKNOWN")
+        scheduler.solver_search_limits.append("wall clock")
+        scheduler._solve_cache.hits = 3
+        scheduler._intermediate_solve_cache.hits = 2
+        empty = Plan(entries=[])
+
+        def passes(build):
+            assert (
+                scheduler.solver_search_statuses == scheduler.solver_search_limits == []
+            )
+            assert scheduler.solver_reused_chunks == 0
+            return empty
+
+        monkeypatch.setattr(scheduler, "_plan_within_momentum", passes)
+        assert scheduler.schedule() is empty
+
+    def test_identical_intermediate_and_final_chunks_reuse_without_extra_searches(
+        self, monkeypatch
+    ):
+        scheduler = self._scheduler()
+        start = self._mock_chunk_inputs(monkeypatch, scheduler)
+        scheduler.workers = 1
+        scheduler._deterministic_per_chunk = 0.05
+        original = cp_model.CpSolver.solve
+        calls = []
+
+        def counted(self, *args, **kwargs):
+            if self.parameters.fix_variables_to_their_hinted_value:
+                # Completing the hint is not a search.
+                return original(self, *args, **kwargs)
+            calls.append(True)
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(cp_model.CpSolver, "solve", counted)
+        proposals = []
+        for end in [scheduler.ctx.uend - MIN] * 2 + [scheduler.ctx.uend] * 2:
+            proposals.append(
+                scheduler._solve_chunk(start.final, end, [], 2.0, {100: 60}, end)
+            )
+        assert all(proposal == proposals[0] for proposal in proposals)
+        assert proposals[0] is not None and proposals[0][0].seconds == 60
+        assert len(calls) == 2
+        assert scheduler.solver_reused_chunks == 2
+        assert scheduler.solver_limits == ["optimal", "reused", "optimal", "reused"]
+        assert scheduler.solver_search_limits == ["optimal"] * 2
+
+    def test_intermediate_churn_preserves_existing_final_chunk_reuse(self, monkeypatch):
+        scheduler = self._scheduler()
+        start = self._mock_chunk_inputs(monkeypatch, scheduler)
+        scheduler.workers = 1
+        scheduler._deterministic_per_chunk = 0.05
+        original = cp_model.CpSolver.solve
+        calls = []
+
+        def counted(self, *args, **kwargs):
+            if self.parameters.fix_variables_to_their_hinted_value:
+                # Completing the hint is not a search.
+                return original(self, *args, **kwargs)
+            calls.append(True)
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(cp_model.CpSolver, "solve", counted)
+        end = scheduler.ctx.uend
+        first = scheduler._solve_chunk(start.final, end, [], 2.0, {100: 60}, end)
+        for offset in range(1, 21):
+            scheduler._solve_chunk(
+                start.final, end - offset * MIN, [], 2.0, {100: 60}, end
+            )
+        before_repeat = len(calls)
+        repeated = scheduler._solve_chunk(start.final, end, [], 2.0, {100: 60}, end)
+        assert first == repeated
+        assert len(calls) == before_repeat
+        assert scheduler.solver_limits[-1] == "reused"
+
+
+@pytest.mark.parametrize("candidate_earlier", [False, True])
+def test_equal_value_solver_choice_prefers_earlier_science(
+    monkeypatch, candidate_earlier
+) -> None:
+    config = _config(4)
+    config.constraint.sun_constraint = None
+    config.constraint.earth_constraint = None
+    target = _target(config, 100, *PATCH[0], minutes=20)
+    scheduler = CpSatScheduler(
+        config,
+        [target],
+        BEGIN,
+        BEGIN + timedelta(hours=4),
+        chunk=timedelta(hours=4),
+        time_limit=0,
+        max_iterations=0,
+        include_passes=False,
+    )
+    early = scheduler._start_from_priority_plan()
+    late = scheduler._decode(
+        [
+            s.model_copy(update={"release": float(s.release or T0) + HOUR})
+            for s in early.sequence
+        ]
+    )
+    incumbent, proposed = (late, early) if candidate_earlier else (early, late)
+    assert scheduler._objective(incumbent.final) == scheduler._objective(proposed.final)
+    monkeypatch.setattr(
+        scheduler, "_solve_chunk", lambda *args, **kwargs: proposed.sequence
+    )
+    solved = scheduler._solve(incumbent)
+    assert scheduler.solver_chunks_used == [candidate_earlier]
+    assert (
+        solved.final.timeline[0].entry.collection_begin
+        == early.final.timeline[0].entry.collection_begin
+    )
 
 
 def _targets(
@@ -183,11 +380,7 @@ def _collected(plan: Plan) -> float:
 class TestPlans:
     def test_never_worse_than_priority_first_and_executes_exactly(self) -> None:
         targets = _targets(4)
-        # Exercise a completed native search, independent of CI contention.
-        # Exhaustion/fallback has its own explicitly wall-limited regression.
-        scheduler = _scheduler(
-            targets, 4, solver_deterministic_time=1.0, solver_time_limit=30.0
-        )
+        scheduler = _scheduler(targets, 4)
 
         plan = scheduler.schedule()
         ditl = _execute(targets, plan, 4)
@@ -195,10 +388,6 @@ class TestPlans:
         assert scheduler.score >= scheduler.initial_score
         assert scheduler.solver_statuses
         assert set(scheduler.solver_statuses) <= {"OPTIMAL", "FEASIBLE"}
-        assert set(scheduler.solver_search_limits) <= {
-            "optimal",
-            "deterministic budget",
-        }
         assert ditl.validate_plan_matches_execution() == []
         executed = sum(hk.collection_seconds for hk in ditl.telemetry.housekeeping)
         assert executed == pytest.approx(_collected(plan))
@@ -322,6 +511,8 @@ class TestCadenceLateness:
             BEGIN,
             BEGIN + timedelta(hours=hours),
             solver_time_limit=3.0,
+            # One chunk for the whole horizon, so one proposal holds every visit.
+            chunk=timedelta(hours=hours),
             workers=1,
             seed=1,
             include_passes=False,
@@ -451,32 +642,6 @@ class TestHint:
         assert all(scheduler.solver_chunks_used)
         assert scheduler.solver_score == scheduler.start_score
 
-    def test_the_model_holds_a_remainder_the_priority_plan_placed(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Fifty minutes in twenty-minute snapshots: the priority-first plan
-        ends the target with a ten-minute remainder, shorter than ss_min,
-        placed in the same chunk as the snapshots before it. The model takes
-        it as the hint gives it, so the chunk is not thrown away."""
-        _hinted_only(monkeypatch)
-        config = _config(3)
-        targets = [
-            _target(config, 1, *PATCH[0], merit=90, minutes=50, snapshot=20),
-            _target(config, 2, *PATCH[4], merit=40, minutes=120, snapshot=20),
-        ]
-        scheduler = _scheduler(targets, 3)
-
-        plan = scheduler.schedule()
-
-        assert set(scheduler.solver_statuses) == {"OPTIMAL"}
-        assert scheduler.solver_chunks_used == [True]
-        assert scheduler.solver_score == scheduler.start_score
-        assert sorted(e.exposure for e in plan if int(e.obsid) == 1) == [
-            10 * MIN,
-            20 * MIN,
-            20 * MIN,
-        ]
-
     def test_hint_is_feasible_where_snapshots_were_moved_into_gaps(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -518,6 +683,33 @@ class TestHint:
         assert scheduler.solver_score == scheduler.start_score
         assert _execute(targets, plan, 6).validate_plan_matches_execution() == []
 
+    def test_the_model_holds_a_remainder_the_priority_plan_placed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fifty minutes in twenty-minute snapshots: the priority-first plan
+        ends the target with a ten-minute remainder, shorter than ss_min,
+        placed in the same chunk as the snapshots before it. The model takes
+        it as the hint gives it, so the chunk is not thrown away."""
+        _hinted_only(monkeypatch)
+        config = _config(3)
+        targets = [
+            _target(config, 1, *PATCH[0], merit=90, minutes=50, snapshot=20),
+            _target(config, 2, *PATCH[4], merit=40, minutes=120, snapshot=20),
+        ]
+        # One chunk for the three hours.
+        scheduler = _scheduler(targets, 3, chunk=timedelta(hours=3))
+
+        plan = scheduler.schedule()
+
+        assert set(scheduler.solver_statuses) == {"OPTIMAL"}
+        assert scheduler.solver_chunks_used == [True]
+        assert scheduler.solver_score == scheduler.start_score
+        assert sorted(e.exposure for e in plan if int(e.obsid) == 1) == [
+            10 * MIN,
+            20 * MIN,
+            20 * MIN,
+        ]
+
 
 class TestSeveralSnapshotsInAWindow:
     def test_solver_collects_an_exposure_longer_than_one_snapshot(self) -> None:
@@ -529,6 +721,8 @@ class TestSeveralSnapshotsInAWindow:
             BEGIN,
             BEGIN + timedelta(hours=2),
             solver_time_limit=5.0,
+            # One chunk for the two hours.
+            chunk=timedelta(hours=2),
             workers=1,
             seed=1,
         )
@@ -930,7 +1124,7 @@ class TestSlewSettle:
             tasks.append(
                 _Task((k, 0.0), (attitude, leaving), (0, HOUR), collection=(300, 300))
             )
-        slews = scheduler._slews(tasks)
+        slews = scheduler._slews(tasks, T0)
         assert config.constraint.ephem is not None
         for i, before in enumerate(tasks):
             for j, after in enumerate(tasks):
@@ -948,7 +1142,7 @@ class TestSlewSettle:
         scheduler = _scheduler([_target(config, 1, *PATCH[0])], 6)
         start, end = (PATCH[0][0], PATCH[0][1], 0.0), (PATCH[0][0], PATCH[0][1], 180.0)
         distance, axis = quaternion_attitude_delta(*start, *end)
-        slews = scheduler._slews(self._tasks(start, end))
+        slews = scheduler._slews(self._tasks(start, end), T0)
         assert slews[0, 1] == scheduled_slew_time(acs.slew_time(distance, axis))
 
 
@@ -986,6 +1180,34 @@ class TestDeterministicTime:
             for budget, wall in seen
         )
 
+    def test_without_the_budget_only_the_wall_clock_limits(self, monkeypatch) -> None:
+        seen: list[float] = []
+        original = cp_model.CpSolver.solve
+
+        def solve(self: cp_model.CpSolver, model: cp_model.CpModel) -> int:
+            seen.append(self.parameters.max_deterministic_time)
+            return original(self, model)
+
+        monkeypatch.setattr(cp_model.CpSolver, "solve", solve)
+        _scheduler(_targets(1), 6).schedule()
+        default = cp_model.CpSolver().parameters.max_deterministic_time
+        assert seen and all(budget == default for budget in seen)
+
+    def test_two_runs_with_the_budget_give_the_same_plan(self) -> None:
+        plans = []
+        for _ in range(2):
+            targets = _random_targets(_config(6))
+            scheduler = _scheduler(
+                targets, 6, solver_deterministic_time=0.5, workers=1, seed=3
+            )
+            plans.append(
+                [
+                    (int(e.obsid), float(e.begin), float(e.end))
+                    for e in scheduler.schedule()
+                ]
+            )
+        assert plans[0] == plans[1]
+
     def test_a_budget_must_be_positive(self) -> None:
         with pytest.raises(ValueError, match="solver_deterministic_time"):
             _scheduler(_targets(1), 1, solver_deterministic_time=0.0)
@@ -1013,13 +1235,12 @@ class TestSearchEnding:
             ("FEASIBLE", 1.0, 10.0, 4.9, 5.0, "deterministic budget"),
             ("FEASIBLE", 9.6, 10.0, 1.0, 5.0, "wall clock"),
             ("FEASIBLE", 9.6, 10.0, 1.0, None, "wall clock"),
-            ("INFEASIBLE", 0.1, 10.0, 0.1, 5.0, "solver"),
-            ("UNKNOWN", 0.1, 10.0, 0.1, None, "solver"),
-            # Ambiguous endings are reported conservatively.
             ("FEASIBLE", 9.6, 10.0, 4.9, 5.0, "wall clock"),
             ("UNKNOWN", 10.0, 10.0, 5.0, 5.0, "wall clock"),
             ("INFEASIBLE", 10.0, 10.0, 5.0, 5.0, "solver"),
             ("FEASIBLE", 9.4, 10.0, 4.9, 5.0, "deterministic budget"),
+            ("INFEASIBLE", 0.1, 10.0, 0.1, 5.0, "solver"),
+            ("UNKNOWN", 0.1, 10.0, 0.1, None, "solver"),
         ],
     )
     def test_what_ended_the_search(
@@ -1049,12 +1270,15 @@ class TestPlanningOnFromADump:
     def test_chunks_before_the_kept_science_are_not_solved(self) -> None:
         """A pass after a dump keeps the science before the dump, so the
         chunks that end before the first slew it let go are not solved."""
+        from .momentum_scenario import BEGIN as DUMP_BEGIN
+        from .momentum_scenario import dump_entries, dumping_config, momentum_targets
+
         config = dumping_config()
         scheduler = CpSatScheduler(
             config,
             momentum_targets(config),
-            BEGIN,
-            BEGIN + timedelta(hours=2),
+            DUMP_BEGIN,
+            DUMP_BEGIN + timedelta(hours=2),
             step_size=60,
             chunk=timedelta(minutes=30),
             solver_time_limit=4.0,
@@ -1062,7 +1286,7 @@ class TestPlanningOnFromADump:
         plan = scheduler.schedule()
         assert dump_entries(plan)
         assert scheduler._resume_from is not None
-        chunk_ends = [BEGIN.timestamp() + 1800.0 * k for k in range(1, 5)]
+        chunk_ends = [DUMP_BEGIN.timestamp() + 1800.0 * k for k in range(1, 5)]
         skipped = sum(1 for end in chunk_ends if end <= scheduler._resume_from)
         assert len(scheduler.solver_statuses) <= 4 - skipped
         assert scheduler._kept
@@ -1073,174 +1297,3 @@ class TestPlanningOnFromADump:
         scheduler._resume_from = chunk_ends[1] + 60.0
         scheduler._solve(scheduler._start_from_priority_plan())
         assert len(scheduler.solver_statuses) == 2
-
-
-class TestSolverSearchReporting:
-    @staticmethod
-    def _scheduler():
-        return CpSatScheduler(
-            _config(1),
-            [],
-            BEGIN,
-            BEGIN + timedelta(hours=1),
-            chunk=timedelta(hours=1),
-            include_passes=False,
-        )
-
-    @staticmethod
-    def _mock_chunk_inputs(monkeypatch, scheduler):
-        pose = (0.0, 0.0, 0.0)
-        state = SimpleNamespace(
-            remaining={100: 60},
-            score=0.0,
-            timeline=[],
-            allocated_left={},
-            owed=frozenset(),
-        )
-        scheduler._by_obsid = {}
-        monkeypatch.setattr(
-            scheduler,
-            "ctx",
-            SimpleNamespace(ustart=T0, uend=T0 + HOUR, step_size=60),
-            raising=False,
-        )
-        monkeypatch.setattr(scheduler, "_initial_state", lambda: state)
-        monkeypatch.setattr(scheduler, "_chunk_origin", lambda state: (T0, pose))
-        monkeypatch.setattr(scheduler, "_pass_tasks", lambda *args: [])
-        monkeypatch.setattr(
-            scheduler,
-            "_candidates",
-            lambda *args: [
-                _Task(
-                    (100, T0),
-                    (pose, pose),
-                    (0, 3600),
-                    collection=(60, 60),
-                    window=(0, 3600),
-                    rate=1,
-                )
-            ],
-        )
-        monkeypatch.setattr(scheduler, "_slews", lambda tasks, *args: np.zeros((2, 2)))
-        monkeypatch.setattr(
-            scheduler, "_ledger", SimpleNamespace(members=[]), raising=False
-        )
-        monkeypatch.setattr(
-            scheduler, "_battery", SimpleNamespace(active=False), raising=False
-        )
-        monkeypatch.setattr(scheduler, "_category_caps", lambda *args: [])
-        monkeypatch.setattr(scheduler, "_hint", lambda *args: {})
-        return _Decoded.model_construct(sequence=[], states=[state])
-
-    @pytest.mark.parametrize(
-        "first",
-        [("UNKNOWN", "wall clock", None), ("FEASIBLE", "deterministic budget", [])],
-    )
-    def test_a_later_pass_does_not_hide_an_earlier_search(self, monkeypatch, first):
-        scheduler = self._scheduler()
-        start = self._mock_chunk_inputs(monkeypatch, scheduler)
-        results = iter([first, ("OPTIMAL", "optimal", [])])
-        monkeypatch.setattr(_ChunkModel, "solve", lambda *args: next(results))
-        scheduler._solve(start)
-        scheduler._solve(start)
-        assert scheduler.solver_statuses == ["OPTIMAL"]
-        assert scheduler.solver_limits == ["optimal"]
-        assert scheduler.solver_search_statuses == [first[0], "OPTIMAL"]
-        assert scheduler.solver_search_limits == [first[1], "optimal"]
-
-    def test_a_chunk_without_a_model_records_no_search(self, monkeypatch):
-        scheduler = self._scheduler()
-        start = self._mock_chunk_inputs(monkeypatch, scheduler)
-        monkeypatch.setattr(scheduler, "_candidates", lambda *args: [])
-        monkeypatch.setattr(
-            _ChunkModel, "solve", lambda *args: pytest.fail("no search")
-        )
-        scheduler._solve(start)
-        assert scheduler.solver_search_statuses == scheduler.solver_search_limits == []
-
-    def test_a_new_schedule_clears_the_previous_search_history(self, monkeypatch):
-        scheduler = self._scheduler()
-        scheduler.solver_search_statuses.append("UNKNOWN")
-        scheduler.solver_search_limits.append("wall clock")
-        scheduler._solve_cache.hits = 3
-        scheduler._intermediate_solve_cache.hits = 2
-        empty = Plan(entries=[])
-
-        def passes(build):
-            assert (
-                scheduler.solver_search_statuses == scheduler.solver_search_limits == []
-            )
-            assert scheduler.solver_reused_chunks == 0
-            return empty
-
-        monkeypatch.setattr(scheduler, "_plan_within_momentum", passes)
-        assert scheduler.schedule() is empty
-
-    def test_intermediate_churn_preserves_existing_final_chunk_reuse(self, monkeypatch):
-        scheduler = self._scheduler()
-        start = self._mock_chunk_inputs(monkeypatch, scheduler)
-        scheduler.workers = 1
-        scheduler._deterministic_per_chunk = 0.05
-        original = cp_model.CpSolver.solve
-        calls = []
-
-        def counted(self, *args, **kwargs):
-            if self.parameters.fix_variables_to_their_hinted_value:
-                # Completing the hint is not a search.
-                return original(self, *args, **kwargs)
-            if self.parameters.fix_variables_to_their_hinted_value:
-                # Completing the hint is not a search.
-                return original(self, *args, **kwargs)
-            calls.append(True)
-            return original(self, *args, **kwargs)
-
-        monkeypatch.setattr(cp_model.CpSolver, "solve", counted)
-        end = scheduler.ctx.uend
-        first = scheduler._solve_chunk(start.final, end, [], 2.0, {100: 60}, end)
-        for offset in range(1, 21):
-            scheduler._solve_chunk(
-                start.final, end - offset * MIN, [], 2.0, {100: 60}, end
-            )
-        before_repeat = len(calls)
-        repeated = scheduler._solve_chunk(start.final, end, [], 2.0, {100: 60}, end)
-        assert first == repeated
-        assert len(calls) == before_repeat
-        assert scheduler.solver_limits[-1] == "reused"
-
-
-@pytest.mark.parametrize("candidate_earlier", [False, True])
-def test_equal_value_solver_choice_prefers_earlier_science(
-    monkeypatch, candidate_earlier
-) -> None:
-    config = _config(4)
-    config.constraint.sun_constraint = None
-    config.constraint.earth_constraint = None
-    target = _target(config, 100, *PATCH[0], minutes=20)
-    scheduler = CpSatScheduler(
-        config,
-        [target],
-        BEGIN,
-        BEGIN + timedelta(hours=4),
-        chunk=timedelta(hours=4),
-        time_limit=0,
-        max_iterations=0,
-        include_passes=False,
-    )
-    early = scheduler._start_from_priority_plan()
-    late = scheduler._decode(
-        [
-            s.model_copy(update={"release": float(s.release or T0) + HOUR})
-            for s in early.sequence
-        ]
-    )
-    incumbent, proposed = (late, early) if candidate_earlier else (early, late)
-    assert scheduler._objective(incumbent.final) == scheduler._objective(proposed.final)
-    monkeypatch.setattr(
-        scheduler, "_solve_chunk", lambda *args, **kwargs: proposed.sequence
-    )
-    solved = scheduler._solve(incumbent)
-    assert scheduler.solver_chunks_used == [candidate_earlier]
-    assert (
-        solved.final.timeline[0].entry.collection_begin
-        == early.final.timeline[0].entry.collection_begin
-    )

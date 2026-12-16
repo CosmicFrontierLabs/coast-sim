@@ -2093,7 +2093,7 @@ dispatch, so configurations without this section behave as before.
   ``max_iterations``, ``earliness_weight``, ``neighborhood``, ``history_length``
 * CP-SAT, for ``cp_sat`` only: ``solver_time_limit``, ``solver_deterministic_time``
   (set it, with ``workers: 1`` and a ``seed``, for runs that repeat exactly),
-  ``chunk_seconds``, ``workers``, ``max_candidates``
+  ``chunk_seconds``, ``workers``, ``max_candidates``, ``local_search_first``
 * ``replanning`` (:class:`~conops.config.ReplanSettings`): for ``rolling`` mode,
   ``horizon_seconds`` (default one day), ``replan_interval_seconds`` (default 12
   hours), ``commit_lead_time_seconds`` (default 0), ``rapid_replans`` and

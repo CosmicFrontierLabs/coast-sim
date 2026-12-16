@@ -53,7 +53,9 @@ def scenario(
     )
     tasks = [_Task(None, (POSE, POSE), (0, 0)), first]
     if hold:
-        tasks.append(_Task(None, (POSE, POSE), (600, 600), duration=60))
+        tasks.append(
+            _Task(None, (POSE, POSE), (600, 600), duration=60, inherits_attitude=True)
+        )
     arrival = 660 if hold else 600
     ids = {}
     for obsid, program, base in ((2, "A", 105), (3, "B", 100)):

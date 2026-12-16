@@ -62,12 +62,25 @@ class _Snapshot(BaseModel):
     release: float | None = None
     """Earliest slew start, which keeps the snapshot where an earlier plan had
     it until a move releases it."""
+    visit: int | None = None
+    """An explicit visit window for an insertion; None selects the next open one."""
     remainder: bool = False
     """Whether the snapshot is the short end of a request's exposure, placed
     earlier in time than the rest of it. The priority-first scheduler places
     the rest first and then lets what is left be shorter than ``ss_min``; the
     decoder meets the remainder first, and takes it on the condition that a
     full snapshot of the request follows (see :attr:`_State.owed`)."""
+
+
+class _PendingWindow(BaseModel):
+    """One admissible request window which an exact insertion may recover."""
+
+    model_config = ConfigDict(frozen=True)
+
+    obsid: int
+    visit: int | None
+    opens: float
+    deadline: float
 
 
 class _State(BaseModel):
@@ -230,6 +243,11 @@ class LocalSearchScheduler(PriorityScheduler):
         self.search_limits: list[str] = []
         """What ended each pass: iteration budget, wall clock, or disabled."""
         self.initial_score = 0.0
+        self._window_repaired = False
+        """Whether :meth:`_repair_window` has recovered a timed visit in
+        this schedule."""
+        self._recovered_window: _PendingWindow | None = None
+        """The one window recovered, which later passes may restore."""
         """Objective of the priority-first plan."""
         self.start_score = 0.0
         """Objective of the chosen decoded start, including any better seed."""
@@ -241,6 +259,8 @@ class LocalSearchScheduler(PriorityScheduler):
         the wheels' momentum where the configuration tracks it."""
         self.search_iterations.clear()
         self.search_limits.clear()
+        self._window_repaired = False
+        self._recovered_window = None
         plan = self._plan_within_momentum(self._plan_once)
         plan = self._refine_settled_plan(plan)
         return self._augment_selected_plan(plan)
@@ -296,6 +316,7 @@ class LocalSearchScheduler(PriorityScheduler):
                     obsid=int(b.entry.obsid),
                     seconds=_collection_seconds(b),
                     release=float(b.entry.begin),
+                    visit=b.entry.visit,
                     remainder=self._below_minimum(
                         self._by_obsid[int(b.entry.obsid)], _collection_seconds(b)
                     ),
@@ -412,11 +433,17 @@ class LocalSearchScheduler(PriorityScheduler):
                         obsid=obsid,
                         seconds=last.seconds + seconds,
                         release=last.release,
+                        visit=last.visit,
                     )
                     continue
                 visit_of = obsid
                 snapshots.append(
-                    _Snapshot(obsid=obsid, seconds=seconds, release=float(entry.begin))
+                    _Snapshot(
+                        obsid=obsid,
+                        seconds=seconds,
+                        release=float(entry.begin),
+                        visit=entry.visit,
+                    )
                 )
                 continue
             visit_of = None
@@ -426,6 +453,7 @@ class LocalSearchScheduler(PriorityScheduler):
                         obsid=obsid,
                         seconds=seconds,
                         release=float(entry.begin),
+                        visit=entry.visit,
                         remainder=self._below_minimum(request, seconds),
                     )
                 )
@@ -464,6 +492,155 @@ class LocalSearchScheduler(PriorityScheduler):
             kept.append(snapshot)
             states.append(state)
         return _Decoded.model_construct(sequence=kept, states=states)
+
+    def _normalized_placements(self, decoded: _Decoded) -> _Decoded:
+        """Retain only actual placements, released where exact decoding put them."""
+        snapshots = []
+        # Leading snapshots that were placed and are already as normalized;
+        # the count stops at the first one that was dropped or changes.
+        unchanged = 0
+        leading = True
+        for snapshot, before, after in zip(
+            decoded.sequence, decoded.states[:-1], decoded.states[1:], strict=True
+        ):
+            if after.cursor <= before.cursor:
+                leading = False
+                continue
+            block = after.timeline[after.cursor - 1]
+            normalized = _Snapshot(
+                obsid=int(block.entry.obsid),
+                seconds=_collection_seconds(block),
+                release=float(block.entry.begin),
+                visit=block.entry.visit,
+                remainder=snapshot.remainder,
+            )
+            leading = leading and normalized == snapshot
+            if leading:
+                unchanged += 1
+            snapshots.append(normalized)
+        # The states up to the first snapshot that changes are those already
+        # decoded; decoding goes on from there.
+        states = decoded.states[: unchanged + 1]
+        for snapshot in snapshots[unchanged:]:
+            states.append(self._step(states[-1], snapshot))
+        return _Decoded.model_construct(sequence=snapshots, states=states)
+
+    def _pending_windows(self, decoded: _Decoded) -> list[_PendingWindow]:
+        """Missing windows with exposure left, in deterministic deadline order."""
+        windows = []
+        for obsid in self._open_requests(decoded):
+            request = self._by_obsid[obsid]
+            target = request.target
+            if request.timed:
+                for visit in request.visit_candidates:
+                    window = target.visit_windows[visit]
+                    if (
+                        window.start < self.ctx.uend
+                        and window.deadline >= self.ctx.ustart
+                    ):
+                        windows.append(
+                            _PendingWindow(
+                                obsid=obsid,
+                                visit=visit,
+                                opens=window.start,
+                                deadline=window.deadline,
+                            )
+                        )
+            elif target.deadline is not None and target.deadline >= self.ctx.ustart:
+                opens = target.earliest_start
+                windows.append(
+                    _PendingWindow(
+                        obsid=obsid,
+                        visit=None,
+                        opens=self.ctx.ustart if opens is None else opens,
+                        deadline=target.deadline,
+                    )
+                )
+        return sorted(
+            windows,
+            key=lambda w: (w.deadline, w.obsid, -1 if w.visit is None else w.visit),
+        )
+
+    def _repair_window(self, decoded: _Decoded) -> _Decoded:
+        """Recover one timed visit, retrying it if a rebuild loses it.
+
+        A long snapshot may fill a plan while a short visit must precede it
+        to meet its window. Try that insertion, or one position earlier, using
+        the full exact decoder and its resource/commitment checks. Keep only
+        a strict objective gain. Search budgets and original native scores
+        remain separate. Later momentum passes may restore the same visit
+        after rebuilding around support, without expanding recovery to other
+        windows after its first success.
+        """
+        windows = self._pending_windows(decoded)
+        recovered = self._recovered_window
+        if recovered is not None:
+            if any(
+                int(block.entry.obsid) == recovered.obsid
+                and block.entry.visit == recovered.visit
+                for block in decoded.final.timeline
+            ):
+                return decoded
+            windows = [
+                window
+                for window in windows
+                if (window.obsid, window.visit) == (recovered.obsid, recovered.visit)
+            ]
+        old_score = self._objective(decoded.final)
+        for window in windows:
+            if window.visit is not None and any(
+                int(block.entry.obsid) == window.obsid
+                and block.entry.visit == window.visit
+                for block in decoded.final.timeline
+            ):
+                continue
+            crossing = len(decoded.sequence)
+            for index, (before, after) in enumerate(
+                zip(decoded.states[:-1], decoded.states[1:], strict=True)
+            ):
+                if (
+                    after.cursor > before.cursor
+                    and after.timeline[after.cursor - 1].end > window.deadline
+                ):
+                    crossing = index
+                    break
+            for position in sorted({crossing, max(0, crossing - 1)}):
+                # The window bounds collection, not the ingress slew. Pin the
+                # intended visit while the exact decoder times its slew/setup.
+                added = self._released(window.obsid).model_copy(
+                    update={"visit": window.visit}
+                )
+                sequence = [
+                    *decoded.sequence[:position],
+                    added,
+                    *decoded.sequence[position:],
+                ]
+                candidate = self._redecode(decoded, sequence, position, position, 1)
+                before, after = candidate.states[position : position + 2]
+                if after.cursor <= before.cursor:
+                    continue
+                placed = after.timeline[after.cursor - 1]
+                if placed.entry.visit != window.visit:
+                    continue
+                candidate = self._normalized_placements(candidate)
+                if window.visit is not None and not any(
+                    int(block.entry.obsid) == window.obsid
+                    and block.entry.visit == window.visit
+                    for block in candidate.final.timeline
+                ):
+                    continue
+                score = self._objective(candidate.final)
+                if score > old_score:
+                    self._window_repaired = True
+                    self._recovered_window = window
+                    self._log(
+                        float(placed.entry.begin),
+                        f"Recovered request {window.obsid} before its deadline; "
+                        f"exact planned value increases by {score - old_score:.6f}",
+                        window.obsid,
+                    )
+                    return candidate
+        return decoded
 
     def _finish_best(self, best: _Decoded) -> Plan:
         """Return the best plan found, or the priority-first plan if better."""
@@ -855,14 +1032,20 @@ class LocalSearchScheduler(PriorityScheduler):
                 if state.cursor > 0
                 else self.ctx.ustart
             )
-            request.select_visit(
-                request.next_visit(
+            if snapshot.visit is None:
+                visit = request.next_visit(
                     last,
                     max(cursor_time, not_before or cursor_time),
                     after_visit=state.last_visit_window.get(obsid),
-                ),
-                self.ctx,
-            )
+                )
+            else:
+                admissible = request.open_visits(
+                    last,
+                    max(cursor_time, not_before or cursor_time),
+                    after_visit=state.last_visit_window.get(obsid),
+                )
+                visit = snapshot.visit if snapshot.visit in admissible else None
+            request.select_visit(visit, self.ctx)
             if request.visit is None:
                 return state
 
