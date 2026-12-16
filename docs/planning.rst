@@ -999,6 +999,10 @@ the search iteration budget; their elapsed time is included in the whole schedul
   and one that cannot be placed there is left out; the search then improves on the
   better of the two starts, so the plan returned scores at least as well as either.
   CP-SAT takes it the same way, each chunk's hint coming from it;
+* ``additional_start_plans``: other plans to decode as independent starting
+  contenders before searching. Each is checked against the current state with its own
+  activity, recorder and battery reservations. ``seed_score`` describes the primary
+  ``start_plan``, and ``start_score`` the start that was selected;
 * ``time_limit``: seconds of search after the priority-first plan is built
   (default 10);
 * ``max_iterations``: changes to try at most. A run limited only by time depends on
@@ -1012,7 +1016,40 @@ the search iteration budget; their elapsed time is included in the whole schedul
   snapshot worth more than none. Primary science value ranks first; earlier
   delivery breaks ties.
 
-Ground passes and locked entries stay where the priority-first plan put them.
+Ground passes and locked entries stay where the priority-first plan put them. Locked
+entries are copied when planning begins, so setting the slew into one does not change
+the caller's entries.
+
+A plan given as ``start_plan`` or in ``additional_start_plans`` is called a seed here.
+Each seed is decoded on its own, as a complete plan with its own reservations for
+sliding activities and its own thruster dumps, and is checked against the recorder,
+the battery and the wheels' capacity over the whole horizon. A seed's activity times
+apply only while that seed is evaluated. The best complete seed is kept as the
+incumbent while the search runs:
+
+* Where the incumbent has thruster dumps, a complete priority-first plan and a search
+  that starts without any seed are built as well, and the best of them becomes the
+  incumbent. The incumbent's dumps are given to the search as its starting layout.
+* The plan the search returns replaces the incumbent only if it is feasible over the
+  whole horizon, keeps every committed observation, and scores higher than the
+  incumbent over the same horizon. A search that fails, for example because a rebuilt
+  plan leaves an activity unreachable, also leaves the incumbent in place.
+* Unused time in a seed is filled before the seed is compared, because a seed can
+  have a gap where the plan it came from observed a request this horizon does not
+  have. ``incumbent_score`` is the seed's own value before the filling.
+* ``incumbent_retained`` is ``True`` where the incumbent was returned, and the log
+  then has the line "Retained the complete feasible incumbent".
+
+Before the search begins, and again in the search's insertions, local search looks
+for a timed visit or a request with a deadline that the plan has left out. It tries
+inserting it where the plan first runs past its deadline, and one position earlier,
+and keeps the insertion only if the plan's score rises. Half of the search's
+insertion attempts are made before such a window's deadline. A request whose deadline
+is before the horizon starts is not proposed.
+
+A science entry in a seed that an interruption cut shorter than the request's minimum
+snapshot is decoded as that same interval and is not extended or moved, so science
+already taken is kept when a plan is rebuilt.
 
 ``scheduler.search_iterations`` and ``scheduler.search_limits`` record every
 local-search pass in the latest ``schedule()`` call, including momentum replans.

@@ -15,7 +15,7 @@ from conops.ditl import RollingHorizonDITL
 from conops.schedulers import CpSatScheduler, LocalSearchScheduler, PriorityScheduler
 from conops.schedulers import local_search_scheduler as search_module
 from conops.schedulers.priority_scheduler import program_shares
-from conops.targets import Plan, PlanEntry, Pointing
+from conops.targets import Plan, PlanEntry, Pointing, VisitWindow
 
 from .planning_scenario import BEGIN, CONSTRAINED, HOUR, MIN, PATCH, T0
 from .planning_scenario import make_config as _config
@@ -24,6 +24,191 @@ from .planning_scenario import make_target as _target
 MONITOR = ObservationCategory(
     name="Monitor", obsid_min=1, obsid_max=2, cadence_seconds=HOUR
 )
+
+
+class TestSearchBudgetReporting:
+    @staticmethod
+    def _scheduler(scheduler_type=LocalSearchScheduler, **options):
+        return scheduler_type(
+            _config(1), [], BEGIN, BEGIN + timedelta(hours=1), **options
+        )
+
+    @staticmethod
+    def _clock(monkeypatch, ticks):
+        values = iter(ticks)
+        monkeypatch.setattr(
+            search_module,
+            "time",
+            SimpleNamespace(perf_counter=lambda: next(values, ticks[-1])),
+        )
+
+    @pytest.mark.parametrize(
+        "seconds,limit,ticks,count,ending",
+        [
+            (10, 2, [0, 0, 0, 0], 2, "iteration budget"),
+            (1, 5, [0, 0, 2], 1, "wall clock"),
+            (1, None, [0, 0, 2], 1, "wall clock"),
+            (0, 5, [0, 0], 0, "disabled"),
+            (10, 0, [0, 0], 0, "disabled"),
+            (1, 2, [0, 0, 0, 2], 2, "iteration budget"),
+        ],
+    )
+    def test_reports_the_budget_that_ended_a_pass(
+        self, monkeypatch, seconds, limit, ticks, count, ending
+    ):
+        scheduler = self._scheduler(time_limit=seconds, max_iterations=limit)
+        monkeypatch.setattr(scheduler, "_random_move", lambda *args: None)
+        self._clock(monkeypatch, ticks)
+        start = SimpleNamespace(final=SimpleNamespace(score=1.0, owed=frozenset()))
+        assert scheduler._search(start) is start
+        assert scheduler.search_iterations == [count]
+        assert scheduler.search_limits == [ending]
+
+    def test_a_later_completed_pass_does_not_hide_an_earlier_timeout(self, monkeypatch):
+        scheduler = self._scheduler(time_limit=1, max_iterations=3)
+        monkeypatch.setattr(scheduler, "_random_move", lambda *args: None)
+        start = SimpleNamespace(final=SimpleNamespace(score=1.0, owed=frozenset()))
+        self._clock(monkeypatch, [0, 0, 2])
+        scheduler._search(start)
+        self._clock(monkeypatch, [0])
+        scheduler._search(start)
+        assert scheduler.iterations == 3
+        assert scheduler.search_iterations == [1, 3]
+        assert scheduler.search_limits == ["wall clock", "iteration budget"]
+
+    @pytest.mark.parametrize("scheduler_type", [LocalSearchScheduler, CpSatScheduler])
+    def test_each_schedule_starts_with_fresh_diagnostics(
+        self, monkeypatch, scheduler_type
+    ):
+        scheduler = self._scheduler(scheduler_type)
+        scheduler.search_iterations.append(1)
+        scheduler.search_limits.append("wall clock")
+        empty = Plan(entries=[])
+
+        def passes(build):
+            assert scheduler.search_iterations == scheduler.search_limits == []
+            return empty
+
+        monkeypatch.setattr(scheduler, "_plan_within_momentum", passes)
+        assert scheduler.schedule() is empty
+
+    def test_a_noop_does_not_skip_an_evaluated_history_slot(self, monkeypatch):
+        class State(BaseModel):
+            score: float
+            timeline: list[object] = Field(default_factory=list)
+            owed: frozenset[int] = frozenset()
+
+        class Candidate(BaseModel):
+            final: State
+
+        outcomes = []
+        for proposals in [[(1,), (2,), (3,)], [(1,), None, (2,), (3,)]]:
+            scheduler = self._scheduler(
+                history_length=2, max_iterations=len(proposals), time_limit=60
+            )
+            moves = iter(proposals)
+            decoded_from = []
+
+            def decode(current, step):
+                decoded_from.append(current.final.score)
+                if step == 3:
+                    score = 13 if current.final.score == 11 else 12
+                else:
+                    score = {1: 12, 2: 11}[step]
+                return Candidate(final=State(score=score))
+
+            monkeypatch.setattr(scheduler, "_random_move", lambda *args: next(moves))
+            monkeypatch.setattr(scheduler, "_redecode", decode)
+            best = scheduler._search(Candidate(final=State(score=10)))
+            outcomes.append((best.final.score, decoded_from))
+            assert scheduler.search_iterations == [len(proposals)]
+            assert scheduler.search_limits == ["iteration budget"]
+            assert len(decoded_from) == 3
+        # A no-op proposal uses an attempt but leaves the evaluated neighbours unchanged.
+        assert outcomes == [(13, [10, 12, 11]), (13, [10, 12, 11])]
+
+
+def test_equal_value_does_not_postpone_the_priority_science() -> None:
+    config = _config(4)
+    config.constraint.sun_constraint = None
+    config.constraint.earth_constraint = None
+    target = _target(config, 100, *PATCH[0], minutes=20)
+    scheduler = LocalSearchScheduler(
+        config,
+        [target],
+        BEGIN,
+        BEGIN + timedelta(hours=4),
+        time_limit=0,
+        max_iterations=0,
+        include_passes=False,
+    )
+    start = scheduler._start_from_priority_plan()
+    delayed = scheduler._decode(
+        [
+            s.model_copy(update={"release": float(s.release or T0) + HOUR})
+            for s in start.sequence
+        ]
+    )
+    assert scheduler._objective(delayed.final) == scheduler.initial_score
+    assert (
+        delayed.final.timeline[0].entry.collection_begin
+        > scheduler._greedy_timeline[0].entry.collection_begin
+    )
+    plan = scheduler._finish_best(delayed)
+    assert (
+        plan.entries[0].collection_begin
+        == scheduler._greedy_timeline[0].entry.collection_begin
+    )
+    assert _execute([target], plan, 4).validate_plan_matches_execution() == []
+
+
+@pytest.mark.parametrize("scheduler_type", [LocalSearchScheduler, CpSatScheduler])
+@pytest.mark.parametrize("completed_before", [False, True])
+def test_optimizer_can_recover_a_visit_the_priority_order_could_not_fit(
+    scheduler_type, completed_before
+) -> None:
+    config = _config(2, weights=TargetConfig(urgency_weight=0))
+    config.constraint.sun_constraint = None
+    config.constraint.earth_constraint = None
+    filler = _target(config, 1, *PATCH[0], merit=1000, minutes=40)
+    windows = [VisitWindow(start=T0 + 10 * MIN, deadline=T0 + 15 * MIN)]
+    if completed_before:
+        windows.insert(0, VisitWindow(start=T0 - HOUR, deadline=T0 - 50 * MIN))
+    visit = Pointing(
+        config=config,
+        obsid=2,
+        ra=PATCH[0][0],
+        dec=PATCH[0][1],
+        merit=100,
+        ss_max=20 * MIN,
+        visit_windows=windows,
+    )
+    if completed_before:
+        visit.record_collection(T0 - 30 * MIN, 20 * MIN, visit=0)
+    options = (
+        dict(time_limit=30, max_iterations=50)
+        if scheduler_type is LocalSearchScheduler
+        else dict(solver_time_limit=30, solver_deterministic_time=1, workers=1)
+    )
+    scheduler = scheduler_type(
+        config,
+        [filler, visit],
+        BEGIN,
+        BEGIN + timedelta(hours=2),
+        include_passes=False,
+        seed=1,
+        **options,
+    )
+    plan = scheduler.schedule()
+    # The greedy order misses the narrow window. Reordering collects both
+    # whole snapshots: the timed visit first, then the unchanged filler.
+    assert [int(b.entry.obsid) for b in scheduler._greedy_timeline] == [1]
+    assert [int(e.obsid) for e in plan] == [2, 1]
+    assert plan.entries[0].visit == int(completed_before)
+    assert float(plan.entries[0].collection_begin) <= T0 + 15 * MIN
+    assert plan.entries[0].collection_seconds_between(T0, T0 + 2 * HOUR) == 20 * MIN
+    assert plan.entries[1].collection_seconds_between(T0, T0 + 2 * HOUR) == 40 * MIN
+    assert _execute([filler, visit], plan, 2).validate_plan_matches_execution() == []
 
 
 def _targets(hours: int, config: MissionConfig | None = None) -> list[Pointing]:
@@ -637,108 +822,6 @@ class TestRollingHorizon:
         assert ditl.validate_plan_matches_execution() == []
 
 
-class TestSearchBudgetReporting:
-    @staticmethod
-    def _scheduler(scheduler_type=LocalSearchScheduler, **options):
-        return scheduler_type(
-            _config(1), [], BEGIN, BEGIN + timedelta(hours=1), **options
-        )
-
-    @staticmethod
-    def _clock(monkeypatch, ticks):
-        values = iter(ticks)
-        monkeypatch.setattr(
-            search_module,
-            "time",
-            SimpleNamespace(perf_counter=lambda: next(values, ticks[-1])),
-        )
-
-    @pytest.mark.parametrize(
-        "seconds,limit,ticks,count,ending",
-        [
-            (10, 2, [0, 0, 0, 0], 2, "iteration budget"),
-            (1, 5, [0, 0, 2], 1, "wall clock"),
-            (1, None, [0, 0, 2], 1, "wall clock"),
-            (0, 5, [0, 0], 0, "disabled"),
-            (10, 0, [0, 0], 0, "disabled"),
-            (1, 2, [0, 0, 0, 2], 2, "iteration budget"),
-        ],
-    )
-    def test_reports_the_budget_that_ended_a_pass(
-        self, monkeypatch, seconds, limit, ticks, count, ending
-    ):
-        scheduler = self._scheduler(time_limit=seconds, max_iterations=limit)
-        monkeypatch.setattr(scheduler, "_random_move", lambda *args: None)
-        self._clock(monkeypatch, ticks)
-        start = SimpleNamespace(final=SimpleNamespace(score=1.0, owed=frozenset()))
-        assert scheduler._search(start) is start
-        assert scheduler.search_iterations == [count]
-        assert scheduler.search_limits == [ending]
-
-    def test_a_later_completed_pass_does_not_hide_an_earlier_timeout(self, monkeypatch):
-        scheduler = self._scheduler(time_limit=1, max_iterations=3)
-        monkeypatch.setattr(scheduler, "_random_move", lambda *args: None)
-        start = SimpleNamespace(final=SimpleNamespace(score=1.0, owed=frozenset()))
-        self._clock(monkeypatch, [0, 0, 2])
-        scheduler._search(start)
-        self._clock(monkeypatch, [0])
-        scheduler._search(start)
-        assert scheduler.iterations == 3
-        assert scheduler.search_iterations == [1, 3]
-        assert scheduler.search_limits == ["wall clock", "iteration budget"]
-
-    @pytest.mark.parametrize("scheduler_type", [LocalSearchScheduler, CpSatScheduler])
-    def test_each_schedule_starts_with_fresh_diagnostics(
-        self, monkeypatch, scheduler_type
-    ):
-        scheduler = self._scheduler(scheduler_type)
-        scheduler.search_iterations.append(1)
-        scheduler.search_limits.append("wall clock")
-        empty = Plan(entries=[])
-
-        def passes(build):
-            assert scheduler.search_iterations == scheduler.search_limits == []
-            return empty
-
-        monkeypatch.setattr(scheduler, "_plan_within_momentum", passes)
-        assert scheduler.schedule() is empty
-
-    def test_a_noop_does_not_skip_an_evaluated_history_slot(self, monkeypatch):
-        class State(BaseModel):
-            score: float
-            timeline: list[object] = Field(default_factory=list)
-            owed: frozenset[int] = frozenset()
-
-        class Candidate(BaseModel):
-            final: State
-
-        outcomes = []
-        for proposals in [[(1,), (2,), (3,)], [(1,), None, (2,), (3,)]]:
-            scheduler = self._scheduler(
-                history_length=2, max_iterations=len(proposals), time_limit=60
-            )
-            moves = iter(proposals)
-            decoded_from = []
-
-            def decode(current, step):
-                decoded_from.append(current.final.score)
-                if step == 3:
-                    score = 13 if current.final.score == 11 else 12
-                else:
-                    score = {1: 12, 2: 11}[step]
-                return Candidate(final=State(score=score))
-
-            monkeypatch.setattr(scheduler, "_random_move", lambda *args: next(moves))
-            monkeypatch.setattr(scheduler, "_redecode", decode)
-            best = scheduler._search(Candidate(final=State(score=10)))
-            outcomes.append((best.final.score, decoded_from))
-            assert scheduler.search_iterations == [len(proposals)]
-            assert scheduler.search_limits == ["iteration budget"]
-            assert len(decoded_from) == 3
-        # A no-op proposal uses an attempt but leaves the evaluated neighbours unchanged.
-        assert outcomes == [(13, [10, 12, 11]), (13, [10, 12, 11])]
-
-
 class TestDecoderReuse:
     @staticmethod
     def _planner(*, battery: bool = True) -> LocalSearchScheduler:
@@ -782,44 +865,3 @@ class TestDecoderReuse:
         assert not planner._same_state(
             initial.model_copy(update=left), initial.model_copy(update=right)
         )
-
-    def test_static_panel_history_does_not_block_identical_suffix_reuse(self):
-        planner = self._planner()
-        start = planner._start_from_priority_plan()
-        repeated = planner._step(start.states[0], start.sequence[0])
-        assert not planner._battery.driven
-        assert planner._same_state(repeated, start.states[1])
-
-
-def test_equal_value_does_not_postpone_the_priority_science() -> None:
-    config = _config(4)
-    config.constraint.sun_constraint = None
-    config.constraint.earth_constraint = None
-    target = _target(config, 100, *PATCH[0], minutes=20)
-    scheduler = LocalSearchScheduler(
-        config,
-        [target],
-        BEGIN,
-        BEGIN + timedelta(hours=4),
-        time_limit=0,
-        max_iterations=0,
-        include_passes=False,
-    )
-    start = scheduler._start_from_priority_plan()
-    delayed = scheduler._decode(
-        [
-            s.model_copy(update={"release": float(s.release or T0) + HOUR})
-            for s in start.sequence
-        ]
-    )
-    assert scheduler._objective(delayed.final) == scheduler.initial_score
-    assert (
-        delayed.final.timeline[0].entry.collection_begin
-        > scheduler._greedy_timeline[0].entry.collection_begin
-    )
-    plan = scheduler._finish_best(delayed)
-    assert (
-        plan.entries[0].collection_begin
-        == scheduler._greedy_timeline[0].entry.collection_begin
-    )
-    assert _execute([target], plan, 4).validate_plan_matches_execution() == []

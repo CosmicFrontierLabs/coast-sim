@@ -1573,9 +1573,7 @@ class CpSatScheduler(LocalSearchScheduler):
         self._intermediate_solve_cache = _ChunkSolveCache()
         self._window_repaired = False
         self._recovered_window = None
-        plan = self._plan_within_momentum(self._plan_once)
-        plan = self._refine_settled_plan(plan)
-        return self._augment_selected_plan(plan)
+        return self._schedule_with_incumbents()
 
     def _plan_once(self) -> Plan:
         start = self._start_from_priority_plan()

@@ -573,6 +573,9 @@ class PriorityScheduler:
         self.step_size = step_size
         self.include_passes = include_passes
         self.locked = list(locked)
+        self._owned_locked: list[PlanEntry] | None = None
+        """Copies of the locked entries, made when planning begins: a slew
+        into one is set on the copy, so the caller's entries are not changed."""
         self.log = log if log is not None else DITLLog()
         self.simulation_start = simulation_start
         self.simulation_end = simulation_end
@@ -674,6 +677,7 @@ class PriorityScheduler:
         empty wheels, and the observation is not planned where it does not.
         """
         # Share integrations across this plan's momentum passes.
+        self._owned_locked = None
         self._momentum_cache: SpanCache = {}
         self._momentum_seed = None
         self._dump_floors = {}
@@ -1361,7 +1365,10 @@ class PriorityScheduler:
             )
 
         kept = {id(block.entry) for block in self._kept}
-        for entry in self.locked:
+        if self._owned_locked is None:
+            # Read caller edits at planning time; reconnect only owned copies.
+            self._owned_locked = [entry.model_copy() for entry in self.locked]
+        for entry in self._owned_locked:
             if id(entry) not in kept:
                 self._place_locked(entry)
         # Mandatory holds reserve their windows before optional contacts.
