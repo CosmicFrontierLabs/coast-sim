@@ -763,6 +763,16 @@ class RollingHorizonDITL(DITL):
                 assumed = activity.hold_start_for_run(self.ustart)
                 if assumed < self.ustart and actual_start is None:
                     actual_start = assumed
+            if (
+                activity.skippable
+                and actual_start is None
+                and activity.latest_start < start
+            ):
+                # Its start window closed without the activity being
+                # committed: an earlier plan skipped it, its instrument not
+                # being in use. It is not offered again, since it could no
+                # longer be reserved.
+                continue
             begin = max(start, activity.begin)
             # A queued request still needs its full duration, even if overdue.
             duration = activity.duration_seconds
@@ -1284,12 +1294,51 @@ class RollingHorizonDITL(DITL):
             rest_time, attitude = max(
                 (self._rest_after(e) for e in pending), key=lambda rest: rest[0]
             )
-            return StartState(time=max(cutoff, rest_time), attitude=attitude)
+            return StartState(
+                time=max(cutoff, rest_time),
+                attitude=attitude,
+                instrument_last_used=self._instrument_last_used(committed, cutoff),
+            )
         # Before the first command, keep the pose the ACS actually holds.
         return StartState(
             time=cutoff,
             attitude=(float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
+            instrument_last_used=self._instrument_last_used(committed, cutoff),
         )
+
+    def _instrument_last_used(
+        self, committed: Sequence[PlanEntry], cutoff: float
+    ) -> dict[str, float]:
+        """When each instrument last observes before ``cutoff``, among the
+        science flown and the science committed, by instrument name."""
+        last: dict[str, float] = {}
+        for entry in [*self.plan.entries, *committed]:
+            name = entry.instrument_name
+            if name is None or entry_obstype(entry) not in PLAN_SCIENCE_OBSTYPES:
+                continue
+            if float(entry.begin) >= cutoff:
+                continue
+            ended = min(float(entry.end), cutoff)
+            last[name] = max(last.get(name, ended), ended)
+        return last
+
+    @property
+    def skipped_activities(self) -> list[ScheduledActivity]:
+        """The activities that may be skipped while their instrument is
+        unused (``ScheduledActivity.skip_if_unused_seconds``), are past
+        their latest end and were not held."""
+        held = {
+            entry.obsid
+            for entry in self.plan.entries
+            if entry_obstype(entry) == ObsType.ACTIVITY
+        }
+        return [
+            activity
+            for activity in self.activities
+            if activity.skippable
+            and activity.obsid not in held
+            and activity.latest_start + activity.duration_seconds <= self.uend
+        ]
 
     def _rest_after(self, entry: PlanEntry) -> tuple[float, Attitude]:
         """Return when an entry leaves the spacecraft at rest, and where.
