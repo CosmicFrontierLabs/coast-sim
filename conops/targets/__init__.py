@@ -39,7 +39,7 @@ from .sequence import ObservationSequence, SequenceStep
 from .target_queue import Queue, TargetQueue, TargetSlewEstimate
 from .too import TOORequest
 from .track import TrackPoint, body_track, track_from_table
-from .visits import VisitWindow, cadence_windows, visit_windows
+from .visits import VisitSeries, VisitWindow, cadence_windows, visit_windows
 
 __all__ = [
     "ACTIVITY_OBSID",
@@ -50,6 +50,7 @@ __all__ = [
     "SequenceStep",
     "MovingPointing",
     "TrackPoint",
+    "VisitSeries",
     "VisitWindow",
     "cadence_windows",
     "visit_windows",

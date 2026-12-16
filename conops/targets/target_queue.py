@@ -899,6 +899,11 @@ class TargetQueue:
             "Ephemeris must be set in TargetQueue before get()"
         )
         self.utime = utime
+        for target in self.targets:
+            # A visit series not yet begun: the next span its first visit
+            # can begin in with the later visits visible in their windows.
+            if getattr(target, "visit_series", None) is not None:
+                target.open_series(utime)
         self.meritsort()
         merit_model = self.merit_model
 

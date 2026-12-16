@@ -241,6 +241,7 @@ class RollingHorizonDITL(DITL):
         self._pending_interruptions: dict[int, float] = {}
         """Science cutoff of an accepted cut, recorded only once it is flown."""
         self._next_replan: float | None = None
+        self._series_begun = False
 
     # ── Public API ────────────────────────────────────────────────────────
 
@@ -268,6 +269,7 @@ class RollingHorizonDITL(DITL):
         self.plan = Plan(ground_contacts=self._booked_ground_contacts())
         self.replans = []
         self._next_replan = None
+        self._series_begun = False
         self._pending_interruptions.clear()
         # The passes belong to the interval: a later one predicts its own.
         self._run_passes = None
@@ -297,9 +299,17 @@ class RollingHorizonDITL(DITL):
         if entry.calibration:
             target.record_calibration(stop, stop - start)
         else:
+            unanchored = (
+                getattr(target, "visit_series", None) is not None
+                and target.series_anchor is None
+            )
             target.record_collection(
                 stop, stop - start, visit=entry.visit, step=self.step_size
             )
+            if unanchored and target.series_anchor is not None:
+                # The later visits of the series now have their windows:
+                # they are planned at once, not at the next scheduled replan.
+                self._series_begun = True
         self._first_collection.setdefault(int(entry.obsid), start)
         for too in self.too_register:
             if too.obsid == entry.obsid:
@@ -398,9 +408,10 @@ class RollingHorizonDITL(DITL):
                     ),
                     reverse=True,
                 )
+        begun, self._series_begun = self._series_begun, False
         if scheduled:
             return ReplanReason.SCHEDULED, triggers
-        if triggers:
+        if triggers or (begun and self.rapid_replans):
             return ReplanReason.RAPID, triggers
         return None, []
 

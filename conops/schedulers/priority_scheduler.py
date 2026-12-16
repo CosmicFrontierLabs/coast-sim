@@ -636,7 +636,55 @@ class PriorityScheduler:
     def schedule(self) -> Plan:
         """Build and return the plan, within the wheels' momentum where the
         configuration tracks it (see :meth:`_plan_within_momentum`)."""
-        return self._plan_within_momentum(self._plan_once)
+        try:
+            return self._plan_within_momentum(self._plan_once)
+        finally:
+            for target in self.targets:
+                self._close_planned_series(target)
+
+    @staticmethod
+    def _close_planned_series(target: Pointing) -> None:
+        """Take back the windows a plan gave the later visits of a series
+        that has not begun: they are set when its first visit is flown."""
+        if getattr(target, "visit_series", None) is not None:
+            target.forget_planned_visits()
+
+    def _plan_later_visits(self, request: _Request, block: _Block) -> None:
+        """Open the later visits of a visit series whose first visit this
+        plan has just placed, so that the plan holds them too.
+
+        Their windows follow from when the first visit begins collecting. A
+        plan that left them for the replan made when the series begins would
+        place other science in their windows, which cannot then be moved
+        where it is under way or unbroken. The first visit is not moved
+        later once the others follow from it.
+        """
+        target = request.target
+        opened = self._open_later_windows(target, block)
+        if not opened:
+            return
+        visits = list(range(1, opened + 1))
+        request.visit_candidates = [*request.visit_candidates, *visits]
+        request.remaining += target.per_visit_seconds * len(visits)
+        self._movable.pop(id(block), None)
+
+    def _open_later_windows(self, target: Pointing, block: _Block) -> int:
+        """Give a series that has not begun the windows of its later visits,
+        from ``block`` where that is its first visit in this plan. Returns
+        how many windows it opened."""
+        if (
+            getattr(target, "visit_series", None) is None
+            or target.series_anchor is not None
+            or block.entry.visit != 0
+            or len(target.visit_windows) != 1
+        ):
+            return 0
+        began = (
+            block.entry.collection_begin
+            if block.entry.collection_begin is not None
+            else block.entry.begin
+        )
+        return target.plan_later_visits(float(began), self.ctx.uend)
 
     def _plan_once(self) -> Plan:
         """Build the plan with the activities and dumps reserved so far."""
@@ -1318,6 +1366,13 @@ class PriorityScheduler:
             own = getattr(target, "own_timing", None)
             if isinstance(own, ObservationTiming):
                 self.ctx.register_timing(int(target.obsid), own)
+            # A visit series not yet begun is planned from its first visit,
+            # in the next span the rest of the series can follow from. The
+            # later visits are planned once this plan has placed the first
+            # (see :meth:`_plan_later_visits`): each pass places it afresh.
+            if getattr(target, "visit_series", None) is not None:
+                self._close_planned_series(target)
+                target.open_series(self.ctx.ustart)
         self.ctx.slew_rate_fractions = self._slew_caps
         self._battery = self._battery_ledger()
         self._momentum: MomentumForecast | None = None
@@ -1390,6 +1445,17 @@ class PriorityScheduler:
                 )
         self._kept = retained
         kept = {id(block.entry) for block in self._kept}
+        # A series whose first visit is kept or locked, and not yet flown,
+        # has its later visits planned from that visit.
+        in_series = {
+            int(target.obsid): target
+            for target in self.targets
+            if getattr(target, "visit_series", None) is not None
+        }
+        for block in self.timeline:
+            begun = in_series.get(int(block.entry.obsid))
+            if begun is not None and not block.is_fixed:
+                self._open_later_windows(begun, block)
         self._kept_visits = {}
         self._kept_visit_windows = {}
         for block in self._kept:
@@ -1725,6 +1791,7 @@ class PriorityScheduler:
                 request.placed_before = True
                 placed[id(request)] += 1
                 self._record_visit(request, block)
+                self._plan_later_visits(request, block)
                 if request.short_remainder and self._continues(request, block):
                     continuing, continue_from = request, block.end
                 following = (
