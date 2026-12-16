@@ -24,6 +24,12 @@ from ..config import (
 )
 from ..config.data_storage import DataStorage, RecorderSummary, RecorderView
 from ..config.observation_timing import ObservationTiming, timing_for
+from ..config.radiator import (
+    BUS_SUBSYSTEM,
+    PAYLOAD_SUBSYSTEM,
+    RadiatorConfiguration,
+)
+from ..config.thermal import ThermalNetwork
 from ..schedulers.recorder import contact_downlink_gb
 from ..simulation.acs import ACS
 from ..simulation.attitude import slew_angular_velocity
@@ -38,6 +44,7 @@ from ..simulation.momentum import (
 from ..simulation.momentum_budget import MomentumBudget, MomentumLimitError
 from ..simulation.passes import Pass, PassTimes
 from ..simulation.slew import Slew
+from ..simulation.thermal_network import ThermalNetworkModel
 from ..targets import AttitudeTimeseriesSchema, Plan, PlanEntry
 from ..targets.plan_entry import extra_data_gb, instrument_modes_of
 from ..targets.too import TOORequest
@@ -215,6 +222,7 @@ class DITLMixin:
     _stored_momentum_tracker: StoredMomentumTracker | None
     too_register: list[TOORequest]
     _plan_validator: Callable[[], PlanExecutionValidator]
+    _thermal_network: ThermalNetworkModel | None
 
     def __init__(
         self,
@@ -312,6 +320,7 @@ class DITLMixin:
         # Initialize common subsystems (can be overridden by subclasses)
         self._init_subsystems()
         self._stored_momentum_tracker = self._build_stored_momentum_tracker()
+        self._reset_thermal_network()
 
     def submit_too(
         self,
@@ -511,6 +520,68 @@ class DITLMixin:
     def _antenna_repoints(self, target: PlanEntry) -> str:
         """The category setting for antenna repoints during ``target``."""
         return self.config.observation_categories.antenna_repoints(int(target.obsid))
+
+    def _reset_thermal_network(self) -> None:
+        """Start the thermal node temperatures from the configured values.
+
+        A later interval on the same simulation continues from the
+        temperatures the last one ended at, as it does from the battery
+        charge and the recorder volume.
+        """
+        current = getattr(self, "_thermal_network", None)
+        if current is not None and current.started:
+            return
+        bus = self.config.spacecraft_bus
+        radiators = getattr(bus, "radiators", None)
+        network = getattr(bus, "thermal", None)
+        if not isinstance(radiators, RadiatorConfiguration) or not isinstance(
+            network, ThermalNetwork
+        ):
+            self._thermal_network = None
+            return
+        self._thermal_network = ThermalNetworkModel.for_spacecraft(
+            radiators.radiators,
+            network,
+            power_sources=[
+                BUS_SUBSYSTEM,
+                PAYLOAD_SUBSYSTEM,
+                *(instrument.name for instrument in self.config.payload.instruments),
+            ],
+        )
+
+    def _thermal_telemetry(
+        self,
+        utime: float,
+        mode: ACSMode,
+        bus_power_w: float | None,
+        payload_power_w: float | None,
+    ) -> tuple[dict[str, float] | None, dict[str, float] | None, float]:
+        """Advance the thermal nodes to this step and return the radiator
+        temperatures, the interior node temperatures and the total radiator
+        heat flow to record.
+
+        Without a thermal node there are no temperatures, and the heat flow
+        is the one the ACS computed at the fixed radiator temperatures.
+        """
+        model = self._thermal_network
+        if model is None:
+            return None, None, self.acs.radiator_heat_dissipation_w
+        exposures = self.acs.radiator_exposures
+        power_w = self.config.payload.power_by_instrument(
+            mode,
+            in_eclipse=self.acs.in_eclipse,
+            instrument_modes=self._instrument_modes_now(mode, utime),
+        )
+        # The whole bus and the whole payload take these names, whatever an
+        # instrument is called.
+        power_w[BUS_SUBSYSTEM] = bus_power_w or 0.0
+        power_w[PAYLOAD_SUBSYSTEM] = payload_power_w or 0.0
+        model.advance(utime, exposures, power_w)
+        return (
+            model.radiator_temperatures_k or None,
+            model.node_temperatures_k or None,
+            model.heat_dissipation_w(exposures),
+        )
 
     def _build_stored_momentum_tracker(self) -> StoredMomentumTracker | None:
         attitude_control = self.config.spacecraft_bus.attitude_control
