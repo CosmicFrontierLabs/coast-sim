@@ -133,6 +133,44 @@ collected in, each visit credited to its entry's window, so a visit that runs pa
 the next window's start is still its own window's and windows need be spaced only
 so that each visit can begin within its own.
 
+Where the spacing matters but the first visit may be taken whenever it fits, give
+the target a :class:`~conops.targets.VisitSeries` in place of visit windows. The
+scheduler places the first visit; each later visit is then due a whole number of
+intervals after the first visit's collection began, and may begin for
+``slack_seconds`` after that. The series keeps its phase from the first visit, so a
+visit taken late in its slack does not move the ones after it.
+
+.. code-block:: python
+
+   from conops.targets import VisitSeries
+
+   Pointing(
+       ...,
+       ss_max=3 * 3600,
+       visit_series=VisitSeries(
+           interval_seconds=9 * 3600, count=4, slack_seconds=3600
+       ),
+   )
+
+The first visit is offered only where every later visit has the target visible in
+its window. ``earliest_start`` and ``deadline`` on the series bound the first visit;
+the target's own ``earliest_start``, ``deadline`` and ``visit_windows`` are not set
+with a series. Once the first visit begins, the later visits are ordinary visit
+windows on the target (``series_anchor`` records when it began). Dispatch then takes
+them as they open.
+
+A planner plans the whole series in the plan that places its first visit: the later
+visits get the windows they would have from that visit, and each is placed in its
+window or left out where nothing fits. The first visit is not moved later once the
+others follow from it. The windows belong to the plan only; the series is anchored
+when its first visit is flown. A rolling run with rapid replans replans at that
+step, so that the later visits are planned from when the first was flown and not
+at the next scheduled replan.
+
+This differs from :func:`~conops.targets.cadence_windows`, where the first epoch is
+part of the request, and from a category's ``cadence_seconds``, which spaces visits
+by a minimum interval without fixing when they happen.
+
 A target that moves across the sky, a Solar System body, is a
 :class:`~conops.targets.MovingPointing`: a pointing whose ``track`` is its position
 at a series of times (:class:`~conops.targets.TrackPoint`, built with
