@@ -517,8 +517,19 @@ executed:
   ``time_share``, each program's share counts the science its targets have collected
   (``collected_seconds``) plus what the plan has given them so far. The scheduler
   re-ranks the requests after every snapshot, so a program falling behind its share
-  moves up; local search values each snapshot by the shares in the plan before it;
-  CP-SAT uses the shares at the start of each chunk.
+  moves up. A program's share at a snapshot counts only the science that comes before
+  that snapshot in time: the value recorded on each entry uses the collection that
+  precedes its decision, whatever order the snapshots were placed in. Science locked
+  or committed later in the horizon is not counted as delivered until it has been
+  collected, though its exposure reserves its target and the time budgets at once.
+  Local search values each snapshot by the shares in the plan before it. CP-SAT
+  prices each candidate by the shares delivered before it in the order the solver
+  chooses, starting from the shares at the start of the chunk.
+* **Urgency.** With ``urgency_weight`` set, a planned snapshot's urgency is evaluated
+  at its own slew start, against its own visit deadline and visibility window, as
+  dispatch evaluates it when it selects the target. The value a request has at the
+  start of the horizon only orders the requests for placement. CP-SAT tabulates the
+  same urgency function at each step a candidate's slew can start on.
 * **Observation groups.** A target in a group (``observation_groups``, see
   :doc:`configuration`) has its earliest start and deadline narrowed by the group's
   window, its snapshots capped by the group's time budget beside its category's, and,
@@ -951,9 +962,9 @@ gave it, so the starting point is that plan. The search then tries:
 A change is kept when it is no worse than the current plan, or than the plan of
 ``history_length`` evaluated changes ago (late-acceptance hill climbing), which
 lets the search cross plateaus. A no-op consumes the attempt budget without
-advancing or skipping a history slot. The objective is merit-weighted science
-time, with each snapshot's
-completion deficit taken from the program shares in the plan before it. By default,
+advancing or skipping a history slot. The objective is science time weighted by
+dynamic merit, with each snapshot's urgency taken at its planned slew start and its
+completion deficit taken from the program shares delivered before it. By default,
 science keeps its value throughout its allowed window; equal-valued plans prefer
 earlier delivery. An explicit positive ``earliness_weight`` reduces a deadline
 snapshot's value as its start moves later. The best plan found is returned.
@@ -1050,9 +1061,12 @@ CP-SAT chooses candidates and their order:
   remove carries over; and every segment from the chunk's to the end of the horizon
   is kept within the limit, so a candidate is traded against the room it takes from
   everything after it (see `Planning within the recorder`_);
-* the objective is merit-weighted science, with the completion deficit at the chunk's
-  start and the earliness discount for requests with a deadline and for cadence
-  visits.
+* the objective is science weighted by dynamic merit: urgency at the step the
+  candidate's slew starts on, the completion deficit from the program shares
+  delivered before the candidate in the chosen order, and the earliness discount for
+  requests with a deadline and for cadence visits. The model works in integers, so
+  these values are rounded inside it; the solution is decoded with the scheduler's
+  exact checks, and the values a plan records are the unrounded ones.
 
 The battery is in the model too, where the battery limits the plan. The horizon
 from the chunk's run to its end is cut into sunlit and eclipse runs. Each candidate
@@ -1143,7 +1157,10 @@ histories; wall-clock-ended searches are never reused.
   machine's speed; the wall-clock limit still applies. Set it, with ``workers`` 1 and
   ``seed``, for runs that repeat exactly;
 * ``chunk``: length of each chunk (default three hours);
-* ``workers``: CP-SAT search workers (default 8);
+* ``workers``: CP-SAT search workers (default 8). With one worker, a chunk whose model
+  has no delivered-share terms is searched by neighbourhood searches only; a chunk
+  that has them is searched by the tree search, with linearization off, because the
+  shares are resolved by propagation;
 * ``max_candidates``: candidates per chunk at most (default 120), those of the
   priority-first plan first, then in priority order.
 
@@ -1437,7 +1454,13 @@ as ``+alloc``.
 Each :class:`~conops.benchmark.BenchmarkResult` reports, measured the same way for every
 contender:
 
-* science time and merit-weighted science;
+* science time and ``dynamic_science``: the seconds actually collected, each weighted
+  by the dynamic ``merit`` the executed entry had when it was selected, including the
+  urgency, cadence, completion-deficit and allocation terms that apply. Repeated
+  visits use their own recorded values, and calibration earns none;
+* ``weighted_science``, the same seconds weighted by the targets' input merits. The
+  table labels the two columns ``dynamic value`` and ``fixed value``. Dynamic value is
+  what the planners optimise, so it is the one to compare them by;
 * time slewing, idle and in contact, and the number of observations;
 * each ToO's response time, and how many started by their deadline;
 * how many other requests with a deadline got their whole exposure;
