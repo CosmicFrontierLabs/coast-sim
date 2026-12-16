@@ -20,7 +20,11 @@ from ..common.enums import SlewAlgorithm
 from ..common.numerics import MIN_SAMPLES
 from ..common.vector import attitude_to_quat
 from ..config import AttitudeControlSystem, MissionConfig
-from ..config.constraint import attitude_constraint_name_for_scopes
+from ..config.constraint import (
+    attitude_constraint_name_for_scope,
+    attitude_constraint_name_for_scopes,
+    attitude_constraint_scope_values,
+)
 from ..config.observation_timing import ObservationTiming, timing_for
 from ..ditl.ditl_log import DITLLog
 from ..simulation.acs import ACS
@@ -119,6 +123,12 @@ class SchedulingContext:
         self._initial_pose: Attitude | None = None
         self._idle_roll_cache: dict[tuple[float, float, float], float] = {}
         self._activity_attitudes: dict[tuple[str, float, float], Attitude] = {}
+        self._roll_memo: dict[
+            tuple[float, float, float, int, int], tuple[object, object, float]
+        ] = {}
+        """Power-optimal instrument rolls by direction, time, constraint and
+        telescope (see :meth:`optimum_roll`): a gap is tried for many
+        requests and a request in many gaps, at the same times."""
         # One slew per attitude pair (and step for avoiding paths), retimed.
         self._slew_cache: dict[
             tuple[Attitude, Attitude, ObsType, int, float, float | None], Slew
@@ -250,15 +260,35 @@ class SchedulingContext:
     def optimum_roll(self, target: PlanEntry, utime: float) -> float:
         """Return the power-optimal instrument roll for a target at ``utime``."""
         ra, dec = target.position_at(utime)
-        return optimum_roll(
+        constraint = observing_constraint_of(target, self.config.constraint)
+        telescope = target.science_telescope()
+        # The two are held with the roll: an identifier alone could be that
+        # of another object made after the one it was taken from was freed.
+        key = (ra, dec, utime, id(constraint), id(telescope))
+        held = self._roll_memo.get(key)
+        if held is not None and held[0] is constraint and held[1] is telescope:
+            return held[2]
+        roll = optimum_roll(
             ra,
             dec,
             utime,
             self.ephem,
             self.config.solar_panel,
-            observing_constraint_of(target, self.config.constraint),
-            telescope=target.science_telescope(),
+            constraint,
+            telescope=telescope,
         )
+        self._roll_memo[key] = (constraint, telescope, roll)
+        return roll
+
+    def share_memos(self, other: "SchedulingContext") -> None:
+        """Take over the slews and rolls ``other`` has worked out. Both
+        contexts must be of the same configuration, ephemeris and span, as
+        the contexts a scheduler makes for the passes of one plan are: a
+        slew is kept by its attitudes, rate and start, and a roll by its
+        direction, time, constraint and telescope, which then give the same
+        in either."""
+        self._slew_cache = other._slew_cache
+        self._roll_memo = other._roll_memo
 
     def select_instrument_roll(
         self, target: PlanEntry, utime: float
@@ -423,9 +453,29 @@ class SchedulingContext:
             return self._hold_cache[key]
         violation = None
         times = [float(utime) for utime in self.steps(begin, end)]
-        with self.config.constraint.held_over(times):
+        # The mode's scopes are the same at every step, so they are resolved
+        # once. Each step is then checked scope by scope, in the order
+        # attitude_violation checks them.
+        constraint = self.config.constraint
+        scopes = attitude_constraint_scope_values(
+            self.config.attitude_constraint_scopes_for_mode(mode)
+        )
+        ra, dec, roll = attitude
+        with constraint.held_over(times):
             for utime in times:
-                if self.attitude_violation(attitude, utime, mode) is not None:
+                if any(
+                    attitude_constraint_name_for_scope(
+                        constraint,
+                        scope,
+                        ra,
+                        dec,
+                        utime,
+                        target_roll=roll,
+                        acs_mode=mode,
+                    )
+                    is not None
+                    for scope in scopes
+                ):
                     violation = utime
                     break
         self._hold_cache[key] = violation

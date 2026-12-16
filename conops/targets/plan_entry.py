@@ -1197,6 +1197,41 @@ class PlanEntry(BaseModel):
                 ]
             ]
 
+        # Windows over the whole ephemeris follow from the constraint, the
+        # pointing or track, and the roll alone, so one evaluation serves
+        # every entry and every plan that asks for the same. The constraint
+        # is identified by its values: one changed in place is another.
+        memo = key = None
+        if (
+            times is None
+            and isinstance(self.constraint, Constraint)
+            # A test double for the rules has no values to identify it by.
+            and isinstance(combined_constraint, BaseModel)
+        ):
+            memo = self.constraint.visibility_memo(self.ephem)
+            key = (
+                combined_constraint.model_dump_json(),
+                effective_roll,
+                tuple((point.utime, point.ra, point.dec) for point in self.track)
+                if self.track
+                else (self.ra, self.dec),
+            )
+            held = memo.get(key)
+            if held is not None:
+                return [list(window) for window in held]
+        windows = self._evaluated_windows(combined_constraint, effective_roll, times)
+        if memo is not None and key is not None:
+            memo[key] = [list(window) for window in windows]
+        return windows
+
+    def _evaluated_windows(
+        self,
+        combined_constraint: ConstraintConfig,
+        effective_roll: float | None,
+        times: list[datetime] | None,
+    ) -> list[list[float]]:
+        """Evaluate the constraint over the ephemeris or the given samples."""
+        assert self.ephem is not None
         if self.track:
             # A moving target: the constraint along its track, resampled on
             # the ephemeris grid, which the moving-body evaluation wants.

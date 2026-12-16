@@ -1,4 +1,5 @@
 from collections.abc import Callable, Sequence
+from functools import lru_cache
 from math import sin
 from typing import cast
 
@@ -913,11 +914,30 @@ def quaternion_slew_path(
     Returns uniformly-spaced intermediate attitudes (including endpoints) as
     separate RA, Dec, and Roll lists (all in degrees).
     """
+    ras, decs, rolls = _slew_path_arrays(ra1, dec1, roll1, ra2, dec2, roll2, steps)
+    return list(ras), list(decs), list(rolls)
+
+
+@lru_cache(maxsize=16384)
+def _slew_path_arrays(
+    ra1: float,
+    dec1: float,
+    roll1: float,
+    ra2: float,
+    dec2: float,
+    roll2: float,
+    steps: int,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """The path's sampled RA, Dec and roll. They follow from the two
+    attitudes alone, and a scheduler asks for the same pair at many start
+    times, so they are kept. The arrays are shared: read, never changed."""
     q1 = attitude_to_quat(ra1, dec1, roll1)
     q2 = attitude_to_quat(ra2, dec2, roll2)
     qs = _batch_quat_slerp(q1, q2, steps)
-    ras, decs, rolls = _batch_quat_to_attitudes(qs)
-    return list(ras), list(decs), list(rolls)
+    arrays = _batch_quat_to_attitudes(qs)
+    for array in arrays:
+        array.setflags(write=False)
+    return arrays
 
 
 # ---------------------------------------------------------------------------
