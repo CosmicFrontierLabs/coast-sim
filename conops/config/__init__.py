@@ -6,7 +6,7 @@ from .communications import (
     BandCapability,
     CommunicationsSystem,
 )
-from .config import MissionConfig
+from .config import MissionConfig, SunConeOnBothAxesWarning
 from .constants import DAY_SECONDS, DTOR
 from .constraint import AttitudeConstraintScope, Constraint, DefaultConstraint
 from .data_generator import DataGeneration, HousekeepingData, ScienceData
@@ -95,6 +95,7 @@ __all__ = [
     "Battery",
     "CommunicationsSystem",
     "MissionConfig",
+    "SunConeOnBothAxesWarning",
     "AllocationSettings",
     "ReplanSettings",
     "SchedulerConfig",

@@ -10,7 +10,12 @@ import rust_ephem
 from pydantic import BaseModel, ConfigDict
 
 from conops.common.enums import ACSMode, ObsType
-from conops.common.vector import attitude_to_quat, quaternion_attitude_delta
+from conops.common.vector import (
+    attitude_to_quat,
+    body_vector_to_eci,
+    quaternion_attitude_delta,
+    vec2radec,
+)
 from conops.config.groundstation import GroundStation, effective_downlink_rate_mbps
 
 from ..common.ephemeris import orbit_at, position_vectors, velocity_vectors
@@ -109,6 +114,32 @@ class AttitudeRateContinuityError(RuntimeError):
 
 
 class DITLMixin:
+    def _telescope_line_of_sight(
+        self, ra: float, dec: float, roll: float, target: object | None
+    ) -> tuple[float, float]:
+        """Where the telescope looks, as RA and Dec in degrees, with the
+        spacecraft at the body attitude ``ra``, ``dec``, ``roll``.
+
+        The telescope is the one ``target`` is observed through, or the
+        payload's one telescope where the target has none or there is no
+        target. With no telescope, or one along the spacecraft boresight,
+        the line of sight is the spacecraft boresight's.
+        """
+        payload = getattr(getattr(self, "config", None), "payload", None)
+        resolve = getattr(target, "science_telescope", None)
+        telescope = resolve() if callable(resolve) else None
+        if telescope is None:
+            fallback = getattr(payload, "telescope_for_target", None)
+            telescope = fallback(None) if callable(fallback) else None
+        mounting = getattr(telescope, "mounting", None)
+        if mounting is None or mounting.is_identity:
+            return ra, dec
+        sky = body_vector_to_eci(ra, dec, roll, mounting.boresight_body)
+        if sky is None:
+            return ra, dec
+        line = vec2radec(sky)
+        return float(np.degrees(line[0])), float(np.degrees(line[1]))
+
     def _instrument_modes_telemetry(
         self, mode: ACSMode | int, utime: float | None = None
     ) -> dict[str, str] | None:

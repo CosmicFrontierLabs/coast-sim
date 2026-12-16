@@ -1468,3 +1468,52 @@ def test_a_slew_sampled_together_matches_each_sample(example_ephem) -> None:
         assert sampled == pytest.approx(slew.attitude(float(t)), abs=1e-9)
     assert together[0] == (10.0, 20.0, 30.0)
     assert together[-1] == pytest.approx((80.0, -10.0, 120.0), abs=1e-9)
+
+
+class TestMountedConesInReferenceFrame:
+    """A slew cone mounted on a body axis, routed in the reference frame."""
+
+    @staticmethod
+    def _mounted(cone, axis):
+        from conops.common.vector import normal_to_boresight_offset_euler_deg
+
+        roll, pitch, yaw = normal_to_boresight_offset_euler_deg(axis)
+        return cone.boresight_offset(roll_deg=roll, pitch_deg=pitch, yaw_deg=yaw)
+
+    def test_axis_is_written_in_the_canonical_frame(self):
+        from conops.config import SpacecraftFrame
+        from conops.simulation.slew import _mounted_cones_in_reference_frame
+
+        frame = SpacecraftFrame(boresight=(0.0, 0.0, 1.0), sun_side=(1.0, 0.0, 0.0))
+        cone = rust_ephem.SunConstraint(min_angle=54.0)
+        # 4 degrees from the boresight toward canonical +Z
+        canonical_axis = np.array(
+            [np.cos(np.radians(4.0)), 0.0, np.sin(np.radians(4.0))]
+        )
+        body_axis = np.asarray(frame.body_from_canonical) @ canonical_axis
+        moved = _mounted_cones_in_reference_frame(self._mounted(cone, body_axis), frame)
+        assert moved.pitch_deg == pytest.approx(-4.0)
+        assert moved.yaw_deg == pytest.approx(0.0, abs=1e-9)
+        assert moved.constraint == cone
+
+    def test_a_cone_on_the_boresight_loses_its_offset(self):
+        from conops.config import SpacecraftFrame
+        from conops.simulation.slew import _mounted_cones_in_reference_frame
+
+        frame = SpacecraftFrame(boresight=(0.0, 0.0, 1.0), sun_side=(1.0, 0.0, 0.0))
+        cone = rust_ephem.SunConstraint(min_angle=54.0)
+        moved = _mounted_cones_in_reference_frame(
+            self._mounted(cone, frame.boresight), frame
+        )
+        assert moved == cone
+
+    def test_other_mounted_hardware_is_not_moved(self):
+        from conops.config import SpacecraftFrame
+        from conops.simulation.slew import _mounted_cones_in_reference_frame
+
+        frame = SpacecraftFrame(boresight=(0.0, 0.0, 1.0), sun_side=(1.0, 0.0, 0.0))
+        cone = rust_ephem.SunConstraint(min_angle=54.0)
+        nested = self._mounted(self._mounted(cone, (0.0, 1.0, 0.0)), (0.0, 0.0, 1.0))
+        assert _mounted_cones_in_reference_frame(nested, frame) is None
+        assert _mounted_cones_in_reference_frame(cone | nested, frame) is None
+        assert _mounted_cones_in_reference_frame(cone, frame) == cone

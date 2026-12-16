@@ -109,9 +109,16 @@ The quaternion remains an inertial-to-body coordinate transform. Consequently, a
    - ``recorder_alert``: Recorder alert level (0=normal, 1=warning, 2=critical)
 
 **Constraint Geometry**
-   - ``sun_angle_deg``: Angular distance from current pointing to Sun in degrees
-   - ``earth_angle_deg``: Angular distance from current pointing to Earth in degrees
-   - ``moon_angle_deg``: Angular distance from current pointing to Moon in degrees
+   - ``sun_angle_deg``: Angular distance from the spacecraft boresight to Sun in degrees
+   - ``earth_angle_deg``: Angular distance from the spacecraft boresight to Earth in degrees
+   - ``moon_angle_deg``: Angular distance from the spacecraft boresight to Moon in degrees
+   - ``telescope_ra``, ``telescope_dec``: The telescope's line of sight in degrees: where the
+     boresight of the telescope observing, or of the payload's one telescope, points at the
+     attitude held. ``ra`` and ``dec`` are the spacecraft boresight's, and the two differ
+     only where the telescope is mounted off that boresight
+   - ``telescope_sun_angle_deg``, ``telescope_earth_angle_deg``, ``telescope_moon_angle_deg``:
+     Angular distance from the telescope's line of sight to the Sun, the Earth and the Moon
+     in degrees. A planned run records the Sun's only, as it does for the spacecraft boresight
    - ``in_constraint``: Name of the constraint currently being violated (e.g. ``"Sun"``,
      ``"Earth Limb"``, ``"Moon"``, ``"Panel"``, ``"Anti-Sun"``, ``"ST Hard"``, ``"ST Soft"``),
      or ``None`` when no constraint is active.

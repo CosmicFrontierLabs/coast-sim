@@ -16,6 +16,7 @@ from ..common.vector import (
     _quaternion_delta,
     angular_separation,
     attitude_to_quat,
+    normal_to_boresight_offset_euler_deg,
     quat_slerp,
     quat_slerp_at,
     quat_to_attitude,
@@ -59,6 +60,49 @@ class _SlewSegment(NamedTuple):
     axis_body: tuple[float, float, float]
     start_quat: npt.NDArray[np.float64]
     end_quat: npt.NDArray[np.float64]
+
+
+def _mounted_cones_in_reference_frame(
+    tree: rust_ephem.ConstraintConfig, frame: SpacecraftFrame
+) -> rust_ephem.ConstraintConfig | None:
+    """A slew tree with its boresight offsets written in the reference frame.
+
+    Each offset must be around a tree that does not depend on the roll (a
+    cone about the mounted axis): only the direction of that axis matters,
+    and it is rotated from the declared body frame into the canonical one.
+    Returns None where the tree holds anything else that depends on the
+    roll, which cannot be moved this way.
+    """
+    if isinstance(tree, rust_ephem.constraints.BoresightOffsetConstraint):
+        inner = tree.constraint
+        if Constraint._tree_contains(inner, Constraint._is_roll_dependent_node):
+            return None
+        pitch, yaw = np.deg2rad(tree.pitch_deg), np.deg2rad(tree.yaw_deg)
+        axis_body = np.array(
+            [np.cos(pitch) * np.cos(yaw), np.cos(pitch) * np.sin(yaw), -np.sin(pitch)]
+        )
+        axis = np.asarray(frame.body_from_canonical, dtype=float).T @ axis_body
+        roll_deg, pitch_deg, yaw_deg = normal_to_boresight_offset_euler_deg(axis)
+        if max(abs(pitch_deg), abs(yaw_deg)) < ATTITUDE_TOLERANCE_DEG:
+            return inner
+        return inner.boresight_offset(
+            roll_deg=roll_deg, pitch_deg=pitch_deg, yaw_deg=yaw_deg
+        )
+    if not Constraint._tree_contains(tree, Constraint._is_roll_dependent_node):
+        return tree
+    members = getattr(tree, "constraints", None)
+    if members is not None:
+        moved = [_mounted_cones_in_reference_frame(m, frame) for m in members]
+        if any(m is None for m in moved):
+            return None
+        return tree.model_copy(update={"constraints": moved})
+    nested = getattr(tree, "constraint", None)
+    if nested is not None:
+        moved_nested = _mounted_cones_in_reference_frame(nested, frame)
+        if moved_nested is None:
+            return None
+        return tree.model_copy(update={"constraint": moved_nested})
+    return None
 
 
 class Slew(BaseModel):
@@ -706,11 +750,15 @@ class Slew(BaseModel):
         self.slewdist = attitude_total
 
     def _predict_in_reference_frame(self, steps: int) -> bool:
-        """Route unmounted slew cones about the declared reference boresight.
+        """Route slew cones about the declared reference boresight.
 
         Waypoint selection and roll interpolation use that reference frame;
         execution and per-axis kinematics retain physical body quaternions.
-        Explicit hardware offsets remain in body coordinates.
+        A cone mounted on a body axis (a boresight offset around a tree that
+        does not depend on the roll) is routed there too, with its axis
+        written in the reference frame, so the detour is the one the
+        canonical configuration takes. A tree with any other mounted
+        hardware keeps the body-coordinate path.
         """
         frame = getattr(getattr(self.config, "spacecraft_bus", None), "frame", None)
         if not isinstance(frame, SpacecraftFrame) or frame.is_identity:
@@ -739,7 +787,9 @@ class Slew(BaseModel):
                     c.ground_contact_constraint,
                 ]
             )
-        if tree is None or Constraint._contains_boresight_offset(tree):
+        if tree is not None:
+            tree = _mounted_cones_in_reference_frame(tree, frame)
+        if tree is None:
             return False
         rotation = np.asarray(frame.quaternion_wxyz)
         inverse = rotation.copy()

@@ -883,15 +883,22 @@ class PlanEntry(BaseModel):
     def science_telescope(self) -> Telescope | None:
         """Resolve the pointing mount, including the bus frame for plain instruments.
 
-        A plain instrument has no independent mount. Its target follows the
-        declared bus boresight, which is +X only in the canonical frame.
-        The cached frame adapter supplies geometry, not another payload device.
+        A plain instrument has no independent mount. Where it observes
+        through a telescope of the payload, its target is pointed with that
+        telescope's mounting. Otherwise its target follows the declared bus
+        boresight, which is +X only in the canonical frame. The cached frame
+        adapter supplies geometry, not another payload device.
         """
         if self.config is None or self.obstype not in self._STATIC_TARGET_OBSTYPES:
             return None
-        instrument = self.config.payload.telescope_for_target(self.instrument_name)
+        payload = self.config.payload
+        instrument = payload.telescope_for_target(self.instrument_name)
         if isinstance(instrument, Telescope):
             return instrument
+        behind = getattr(payload, "telescope_behind", None)
+        through = behind(instrument) if callable(behind) else None
+        if isinstance(through, Telescope):
+            return through
         frame = getattr(self.config.spacecraft_bus, "frame", None)
         if not isinstance(frame, SpacecraftFrame) or frame.is_identity:
             return None

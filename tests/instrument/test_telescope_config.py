@@ -11,6 +11,7 @@ from conops.config import (
     InstrumentMounting,
     MissionConfig,
     Payload,
+    SunConeOnBothAxesWarning,
     Telescope,
     TelescopeConfig,
     TelescopeType,
@@ -511,6 +512,45 @@ class TestTelescopeConstraint:
         assert payload.telescope_for_target("T1") is scope
         assert payload.telescope_for_target(None) is scope
 
+    def test_an_instrument_observes_through_the_telescope_it_names(self) -> None:
+        """The link is by the telescope's name and is kept through a dump
+        and a load; an instrument without one has no telescope behind it."""
+        scope = Telescope(name="T1", boresight=(0.0, 0.0, 1.0))
+        cam = Instrument(name="Camera", telescope="T1")
+        other = Instrument(name="Monitor")
+        payload = Payload(instruments=[scope, cam, other])
+
+        assert payload.telescope_behind(cam) is scope
+        assert payload.telescope_behind(scope) is scope
+        assert payload.telescope_behind(other) is None
+        assert payload.telescope_behind(None) is None
+        again = Payload.model_validate(payload.model_dump(mode="json"))
+        loaded = again.telescope_behind(again.instruments[1])
+        assert isinstance(again.instruments[1], Instrument)
+        assert not isinstance(again.instruments[1], Telescope)
+        assert loaded is again.instruments[0]
+
+    def test_an_instrument_names_exactly_one_telescope_of_the_payload(self) -> None:
+        with pytest.raises(ValueError, match="does not identify exactly one"):
+            Payload(instruments=[Instrument(name="Camera", telescope="T9")])
+        with pytest.raises(ValueError, match="does not identify exactly one"):
+            # Another plain instrument is not a telescope to observe through.
+            Payload(
+                instruments=[
+                    Instrument(name="Monitor"),
+                    Instrument(name="Camera", telescope="Monitor"),
+                ]
+            )
+
+    def test_a_telescope_does_not_observe_through_another(self) -> None:
+        with pytest.raises(ValueError, match="mounting of its own"):
+            Payload(
+                instruments=[
+                    Telescope(name="T1"),
+                    Telescope(name="T2", telescope="T1"),
+                ]
+            )
+
     def test_combined_skips_non_telescope_instruments(self) -> None:
         cam = Instrument(name="Camera")
         scope = Telescope(constraint=self._sun_constraint())
@@ -606,3 +646,66 @@ class TestTelescopeConstraintMissionConfig:
         config = MissionConfig(payload=payload, spacecraft_bus=bus)
         assert config.constraint.telescope_hard_constraint is not None
         assert config.constraint.roll_dependent_constraint is None
+
+
+class TestSunConeOnBothAxes:
+    """A Sun cone in an imaging-quality field is about the telescope's line
+    of sight and one in the safety constraint about the spacecraft
+    boresight, so both together are flagged once a telescope is offset."""
+
+    OFFSET = (float(np.cos(np.radians(4.0))), float(np.sin(np.radians(4.0))), 0.0)
+
+    @staticmethod
+    def _config(boresight: tuple[float, float, float], **constraints: object):  # type: ignore[no-untyped-def]
+        return MissionConfig(
+            payload=Payload(instruments=[Telescope(name="T1", boresight=boresight)]),
+            constraint=Constraint(**constraints),
+        )
+
+    def test_an_offset_telescope_with_the_sun_kept_from_both_axes_warns(self) -> None:
+        with pytest.warns(SunConeOnBothAxesWarning, match="'T1'"):
+            self._config(
+                self.OFFSET,
+                sun_constraint=rust_ephem.SunConstraint(min_angle=54.0),
+                safety_constraint=rust_ephem.SunConstraint(min_angle=54.0)
+                | rust_ephem.MoonConstraint(min_angle=5.0),
+            )
+
+    @pytest.mark.parametrize(
+        ("boresight", "constraints"),
+        [
+            # The Sun kept from the spacecraft boresight alone.
+            (
+                OFFSET,
+                {
+                    "sun_constraint": None,
+                    "safety_constraint": rust_ephem.SunConstraint(min_angle=54.0),
+                },
+            ),
+            # The Sun kept from the line of sight alone.
+            (
+                OFFSET,
+                {
+                    "sun_constraint": rust_ephem.SunConstraint(min_angle=54.0),
+                    "safety_constraint": rust_ephem.MoonConstraint(min_angle=5.0),
+                },
+            ),
+            # A telescope along the spacecraft boresight: the axes are one.
+            (
+                (1.0, 0.0, 0.0),
+                {
+                    "sun_constraint": rust_ephem.SunConstraint(min_angle=54.0),
+                    "safety_constraint": rust_ephem.SunConstraint(min_angle=54.0),
+                },
+            ),
+        ],
+        ids=["boresight only", "line of sight only", "telescope on the boresight"],
+    )
+    def test_other_configurations_do_not_warn(
+        self, boresight: tuple[float, float, float], constraints: dict[str, object]
+    ) -> None:
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SunConeOnBothAxesWarning)
+            self._config(boresight, **constraints)
