@@ -753,6 +753,10 @@ class TargetQueue:
         for other in self.targets:
             if other.done or other.merit <= 0:
                 continue
+            # A request its budget has no room for is never selected, so no
+            # time is kept for it either.
+            if not self._within_budget(other):
+                continue
             # A windowed request is kept for the visit it would be selected
             # for now, which its window may point elsewhere.
             visit = (
