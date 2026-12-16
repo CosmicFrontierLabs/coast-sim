@@ -717,7 +717,10 @@ def test_a_dump_waits_for_a_fixed_firing_attitude_to_be_allowed(minutes: int) ->
     assert any("firing attitude" in d for d in descriptions)
 
 
-@pytest.mark.parametrize("minutes", [40, 50, 60, 70])
+# At 40 minutes the plan now leaves each observation in time to slew to a
+# safe attitude, collects more, and reaches the planning level too close to
+# the end of the horizon for a dump to fit: the next plan reserves it.
+@pytest.mark.parametrize("minutes", [50, 60, 70])
 def test_the_planner_reserves_a_dump_that_waits_for_its_fixed_attitude(
     minutes: int,
 ) -> None:
@@ -803,3 +806,47 @@ def test_a_planned_dump_that_waits_executes_as_planned(minutes: int) -> None:
     run.step_size = STEP
     assert run.calc()
     assert run.validate_plan_matches_execution() == []
+
+
+@pytest.mark.parametrize("minutes", [40, 50])
+def test_a_dump_moves_to_a_safe_attitude_where_its_own_cannot_be_held(
+    minutes: int,
+) -> None:
+    """A dump holds the attitude the spacecraft has when it is called for.
+    At these orbit phases the Earth's limb crosses that attitude during the
+    dump, which the safety constraint forbids. Dispatch slews to a safe
+    attitude for the dump, as the planners do for a block that follows what
+    precedes it; before, it held the attitude through the violation. The
+    starting momentum brings the dump on while the target is observed, at
+    any phase from 30 to 70 minutes."""
+    begin = BEGIN + timedelta(minutes=minutes)
+    end = begin + timedelta(hours=3)
+    config = _config(
+        capacity_n_m_s=10.0,
+        initial_momentum_body_n_m_s=(7.6, 0.0, 0.0),
+        thruster_dump=ThrusterDumpConfig(duration_seconds=600.0),
+    )
+    config.constraint.safety_constraint = EarthLimbConstraint(min_angle=10)
+    config.constraint.ephem = TLEEphemeris(
+        tle="examples/example.tle", begin=begin, end=end, step_size=STEP
+    )
+    target = Pointing(
+        config=config,
+        obsid=1,
+        name="Held",
+        ra=80.0,
+        dec=-20.0,
+        merit=100.0,
+        ss_min=600,
+        ss_max=3 * 3600,
+    )
+    target.exptime = 3 * 3600
+    ditl = create_ditl(config, [target], begin, end)
+    ditl.step_size = STEP
+    assert ditl.calc()
+    assert ditl.validate_plan_matches_execution() == []
+    dumps = [e for e in ditl.plan if e.desaturation]
+    assert len(dumps) == 1
+    assert dumps[0].slewtime > 0
+    assert (float(dumps[0].ra), float(dumps[0].dec)) != (80.0, -20.0)
+    assert any("slewing to a safe attitude" in e.description for e in ditl.log.events)
