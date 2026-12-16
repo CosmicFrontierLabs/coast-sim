@@ -373,6 +373,7 @@ class TestRolling:
                 max_iterations=20,
                 replanning=ReplanSettings(
                     horizon_seconds=5400,
+                    context_seconds=7200,
                     replan_interval_seconds=1800,
                     commit_lead_time_seconds=600,
                     rapid_replans=False,
@@ -385,6 +386,7 @@ class TestRolling:
 
         assert isinstance(ditl, RollingHorizonDITL)
         assert ditl.horizon == timedelta(minutes=90)
+        assert ditl.context == timedelta(minutes=120)
         assert ditl.replan_interval == timedelta(minutes=30)
         assert ditl.commit_lead_time == timedelta(minutes=10)
         assert not ditl.rapid_replans and not ditl.allow_interrupts

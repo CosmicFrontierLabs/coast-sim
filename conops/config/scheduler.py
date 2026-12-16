@@ -56,7 +56,19 @@ class ReplanSettings(ConfigModel):
     """When a rolling-horizon simulation replans."""
 
     horizon_seconds: float = Field(
-        default=86400.0, gt=0, description="How far ahead each plan looks"
+        default=86400.0,
+        gt=0,
+        description="How far ahead the plan written at each replan reaches",
+    )
+    context_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "How far ahead each replan plans, when that is further than "
+            "horizon_seconds: the scheduler plans this far, and only the "
+            "activities that begin within horizon_seconds are written to the "
+            "plan. None plans horizon_seconds and writes all of it"
+        ),
     )
     replan_interval_seconds: float = Field(
         default=43200.0, gt=0, description="Time between scheduled replans"
@@ -74,6 +86,18 @@ class ReplanSettings(ConfigModel):
         default=True,
         description="Whether a rapid replan may cut short the observation in progress",
     )
+
+    @model_validator(mode="after")
+    def _context_reaches_horizon(self) -> ReplanSettings:
+        if (
+            self.context_seconds is not None
+            and self.context_seconds < self.horizon_seconds
+        ):
+            raise ValueError(
+                "context_seconds must be at least horizon_seconds: a plan "
+                "cannot be written further ahead than it is planned"
+            )
+        return self
 
 
 class AllocationSettings(ConfigModel):
