@@ -31,6 +31,7 @@ from ..config import MissionConfig
 from ..ditl.ditl_log import DITLLog
 from ..ditl.plan_validator import PLAN_SCIENCE_OBSTYPES, entry_obstype
 from ..targets import Plan, Pointing
+from ..targets.merit import MeritBreakdown
 from ..targets.plan_entry import snapshot_min_seconds
 from .battery import Additions
 from .priority_scheduler import (
@@ -61,12 +62,25 @@ class _Snapshot(BaseModel):
     release: float | None = None
     """Earliest slew start, which keeps the snapshot where an earlier plan had
     it until a move releases it."""
+    visit: int | None = None
+    """An explicit visit window for an insertion; None selects the next open one."""
     remainder: bool = False
     """Whether the snapshot is the short end of a request's exposure, placed
     earlier in time than the rest of it. The priority-first scheduler places
     the rest first and then lets what is left be shorter than ``ss_min``; the
     decoder meets the remainder first, and takes it on the condition that a
     full snapshot of the request follows (see :attr:`_State.owed`)."""
+
+
+class _PendingWindow(BaseModel):
+    """One admissible request window which an exact insertion may recover."""
+
+    model_config = ConfigDict(frozen=True)
+
+    obsid: int
+    visit: int | None
+    opens: float
+    deadline: float
 
 
 class _State(BaseModel):
@@ -229,6 +243,11 @@ class LocalSearchScheduler(PriorityScheduler):
         self.search_limits: list[str] = []
         """What ended each pass: iteration budget, wall clock, or disabled."""
         self.initial_score = 0.0
+        self._window_repaired = False
+        """Whether :meth:`_repair_window` has recovered a timed visit in
+        this schedule."""
+        self._recovered_window: _PendingWindow | None = None
+        """The one window recovered, which later passes may restore."""
         """Objective of the priority-first plan."""
         self.start_score = 0.0
         """Objective of the chosen decoded start, including any better seed."""
@@ -240,6 +259,8 @@ class LocalSearchScheduler(PriorityScheduler):
         the wheels' momentum where the configuration tracks it."""
         self.search_iterations.clear()
         self.search_limits.clear()
+        self._window_repaired = False
+        self._recovered_window = None
         plan = self._plan_within_momentum(self._plan_once)
         plan = self._refine_settled_plan(plan)
         return self._augment_selected_plan(plan)
@@ -281,9 +302,9 @@ class LocalSearchScheduler(PriorityScheduler):
             for b in self._greedy_timeline
             if not b.is_fixed and id(b.entry) not in fixed_entries
         ]
+        self._fixed = fixed
         self.initial_score = self._timeline_score(science)
 
-        self._fixed = fixed
         # A window that failed in priority order may fit in another order.
         for request in self._by_obsid.values():
             request.skipped.clear()
@@ -295,6 +316,7 @@ class LocalSearchScheduler(PriorityScheduler):
                     obsid=int(b.entry.obsid),
                     seconds=_collection_seconds(b),
                     release=float(b.entry.begin),
+                    visit=b.entry.visit,
                     remainder=self._below_minimum(
                         self._by_obsid[int(b.entry.obsid)], _collection_seconds(b)
                     ),
@@ -411,11 +433,17 @@ class LocalSearchScheduler(PriorityScheduler):
                         obsid=obsid,
                         seconds=last.seconds + seconds,
                         release=last.release,
+                        visit=last.visit,
                     )
                     continue
                 visit_of = obsid
                 snapshots.append(
-                    _Snapshot(obsid=obsid, seconds=seconds, release=float(entry.begin))
+                    _Snapshot(
+                        obsid=obsid,
+                        seconds=seconds,
+                        release=float(entry.begin),
+                        visit=entry.visit,
+                    )
                 )
                 continue
             visit_of = None
@@ -425,6 +453,7 @@ class LocalSearchScheduler(PriorityScheduler):
                         obsid=obsid,
                         seconds=seconds,
                         release=float(entry.begin),
+                        visit=entry.visit,
                         remainder=self._below_minimum(request, seconds),
                     )
                 )
@@ -463,6 +492,155 @@ class LocalSearchScheduler(PriorityScheduler):
             kept.append(snapshot)
             states.append(state)
         return _Decoded.model_construct(sequence=kept, states=states)
+
+    def _normalized_placements(self, decoded: _Decoded) -> _Decoded:
+        """Retain only actual placements, released where exact decoding put them."""
+        snapshots = []
+        # Leading snapshots that were placed and are already as normalized;
+        # the count stops at the first one that was dropped or changes.
+        unchanged = 0
+        leading = True
+        for snapshot, before, after in zip(
+            decoded.sequence, decoded.states[:-1], decoded.states[1:], strict=True
+        ):
+            if after.cursor <= before.cursor:
+                leading = False
+                continue
+            block = after.timeline[after.cursor - 1]
+            normalized = _Snapshot(
+                obsid=int(block.entry.obsid),
+                seconds=_collection_seconds(block),
+                release=float(block.entry.begin),
+                visit=block.entry.visit,
+                remainder=snapshot.remainder,
+            )
+            leading = leading and normalized == snapshot
+            if leading:
+                unchanged += 1
+            snapshots.append(normalized)
+        # The states up to the first snapshot that changes are those already
+        # decoded; decoding goes on from there.
+        states = decoded.states[: unchanged + 1]
+        for snapshot in snapshots[unchanged:]:
+            states.append(self._step(states[-1], snapshot))
+        return _Decoded.model_construct(sequence=snapshots, states=states)
+
+    def _pending_windows(self, decoded: _Decoded) -> list[_PendingWindow]:
+        """Missing windows with exposure left, in deterministic deadline order."""
+        windows = []
+        for obsid in self._open_requests(decoded):
+            request = self._by_obsid[obsid]
+            target = request.target
+            if request.timed:
+                for visit in request.visit_candidates:
+                    window = target.visit_windows[visit]
+                    if (
+                        window.start < self.ctx.uend
+                        and window.deadline >= self.ctx.ustart
+                    ):
+                        windows.append(
+                            _PendingWindow(
+                                obsid=obsid,
+                                visit=visit,
+                                opens=window.start,
+                                deadline=window.deadline,
+                            )
+                        )
+            elif target.deadline is not None and target.deadline >= self.ctx.ustart:
+                opens = target.earliest_start
+                windows.append(
+                    _PendingWindow(
+                        obsid=obsid,
+                        visit=None,
+                        opens=self.ctx.ustart if opens is None else opens,
+                        deadline=target.deadline,
+                    )
+                )
+        return sorted(
+            windows,
+            key=lambda w: (w.deadline, w.obsid, -1 if w.visit is None else w.visit),
+        )
+
+    def _repair_window(self, decoded: _Decoded) -> _Decoded:
+        """Recover one timed visit, retrying it if a rebuild loses it.
+
+        A long snapshot may fill a plan while a short visit must precede it
+        to meet its window. Try that insertion, or one position earlier, using
+        the full exact decoder and its resource/commitment checks. Keep only
+        a strict objective gain. Search budgets and original native scores
+        remain separate. Later momentum passes may restore the same visit
+        after rebuilding around support, without expanding recovery to other
+        windows after its first success.
+        """
+        windows = self._pending_windows(decoded)
+        recovered = self._recovered_window
+        if recovered is not None:
+            if any(
+                int(block.entry.obsid) == recovered.obsid
+                and block.entry.visit == recovered.visit
+                for block in decoded.final.timeline
+            ):
+                return decoded
+            windows = [
+                window
+                for window in windows
+                if (window.obsid, window.visit) == (recovered.obsid, recovered.visit)
+            ]
+        old_score = self._objective(decoded.final)
+        for window in windows:
+            if window.visit is not None and any(
+                int(block.entry.obsid) == window.obsid
+                and block.entry.visit == window.visit
+                for block in decoded.final.timeline
+            ):
+                continue
+            crossing = len(decoded.sequence)
+            for index, (before, after) in enumerate(
+                zip(decoded.states[:-1], decoded.states[1:], strict=True)
+            ):
+                if (
+                    after.cursor > before.cursor
+                    and after.timeline[after.cursor - 1].end > window.deadline
+                ):
+                    crossing = index
+                    break
+            for position in sorted({crossing, max(0, crossing - 1)}):
+                # The window bounds collection, not the ingress slew. Pin the
+                # intended visit while the exact decoder times its slew/setup.
+                added = self._released(window.obsid).model_copy(
+                    update={"visit": window.visit}
+                )
+                sequence = [
+                    *decoded.sequence[:position],
+                    added,
+                    *decoded.sequence[position:],
+                ]
+                candidate = self._redecode(decoded, sequence, position, position, 1)
+                before, after = candidate.states[position : position + 2]
+                if after.cursor <= before.cursor:
+                    continue
+                placed = after.timeline[after.cursor - 1]
+                if placed.entry.visit != window.visit:
+                    continue
+                candidate = self._normalized_placements(candidate)
+                if window.visit is not None and not any(
+                    int(block.entry.obsid) == window.obsid
+                    and block.entry.visit == window.visit
+                    for block in candidate.final.timeline
+                ):
+                    continue
+                score = self._objective(candidate.final)
+                if score > old_score:
+                    self._window_repaired = True
+                    self._recovered_window = window
+                    self._log(
+                        float(placed.entry.begin),
+                        f"Recovered request {window.obsid} before its deadline; "
+                        f"exact planned value increases by {score - old_score:.6f}",
+                        window.obsid,
+                    )
+                    return candidate
+        return decoded
 
     def _finish_best(self, best: _Decoded) -> Plan:
         """Return the best plan found, or the priority-first plan if better."""
@@ -683,29 +861,33 @@ class LocalSearchScheduler(PriorityScheduler):
         return -math.inf if state.owed else state.score
 
     def _timeline_score(
-        self, science: Sequence[_Block], *, freeze_merits: bool = False
+        self,
+        science: Sequence[_Block],
+        *,
+        freeze_merits: bool = False,
     ) -> float:
         """Score a priority-first timeline's science blocks, in time order."""
         total = 0.0
+        science = sorted(
+            (b for b in science if int(b.entry.obsid) in self._by_obsid),
+            key=lambda b: float(b.entry.begin),
+        )
+        retained = sorted(self._fixed, key=lambda block: block.end)
+        cursor = 0
         programs = dict(self._delivered)
         left = dict(self._initial_allocated)
-        for block in sorted(science, key=lambda b: float(b.entry.begin)):
-            request = self._by_obsid.get(int(block.entry.obsid))
-            if request is None:
-                continue
-            value = self._value(request, program_shares(programs))
+        for block in science:
+            request = self._by_obsid[int(block.entry.obsid)]
+            before = float(block.entry.begin)
+            while cursor < len(retained) and retained[cursor].end <= before:
+                self._add_program_collection(programs, [retained[cursor]], before)
+                cursor += 1
+            value = self._value(request, program_shares(programs), block.entry)
             total += self._scored(
                 left, request, block, value, freeze_merits=freeze_merits
             )
-            self._add_program_seconds(programs, request, block)
+            self._add_program_collection(programs, [block], block.end)
         return total
-
-    @staticmethod
-    def _add_program_seconds(
-        programs: dict[str, float], request: _Request, block: _Block
-    ) -> None:
-        program = request.category.program_name
-        programs[program] = programs.get(program, 0.0) + _collection_seconds(block)
 
     def _scored(
         self,
@@ -722,12 +904,12 @@ class LocalSearchScheduler(PriorityScheduler):
         collection starts in, are worth ``_allocated_factor`` more, and use up
         that time in ``left``.
         """
-        contribution = self._contribution(request, block, value)
         scale = self._allocation_scale(left, request, block)
+        value = MeritBreakdown.allocated_value(value, scale)
         if freeze_merits:
             for entry in [block.entry, *block.steps]:
-                entry.merit = value * scale
-        return contribution * scale
+                entry.merit = value
+        return self._contribution(request, block, value)
 
     def _allocation_scale(
         self, left: dict[tuple[int, int], float], request: _Request, block: _Block
@@ -850,14 +1032,20 @@ class LocalSearchScheduler(PriorityScheduler):
                 if state.cursor > 0
                 else self.ctx.ustart
             )
-            request.select_visit(
-                request.next_visit(
+            if snapshot.visit is None:
+                visit = request.next_visit(
                     last,
                     max(cursor_time, not_before or cursor_time),
                     after_visit=state.last_visit_window.get(obsid),
-                ),
-                self.ctx,
-            )
+                )
+            else:
+                admissible = request.open_visits(
+                    last,
+                    max(cursor_time, not_before or cursor_time),
+                    after_visit=state.last_visit_window.get(obsid),
+                )
+                visit = snapshot.visit if snapshot.visit in admissible else None
+            request.select_visit(visit, self.ctx)
             if request.visit is None:
                 return state
 
@@ -898,16 +1086,21 @@ class LocalSearchScheduler(PriorityScheduler):
             # Freeze the value the snapshot has here onto its entry, with the
             # allocation's share, as the priority-first scheduler does: a
             # Target of Opportunity must beat it to interrupt the observation.
-            value = self._value(request, program_shares(state.programs))
+            programs = dict(state.programs)
+            self._add_program_collection(
+                programs, timeline[state.cursor : index], float(block.entry.begin)
+            )
+            value = self._value(request, program_shares(programs), block.entry)
             allocated_left = dict(state.allocated_left)
             scale = self._allocation_scale(allocated_left, request, block)
-            block.entry.merit = value * scale
-            score = state.score + self._contribution(request, block, value) * scale
+            value = MeritBreakdown.allocated_value(value, scale)
+            for entry in [block.entry, *block.steps]:
+                entry.merit = value
+            score = state.score + self._contribution(request, block, value)
 
             left = dict(state.remaining)
             left[obsid] = remaining - _collection_seconds(block)
-            programs = dict(state.programs)
-            self._add_program_seconds(programs, request, block)
+            self._add_program_collection(programs, [block], block.end)
             categories = dict(state.categories)
             name = request.category.name
             categories[name] = categories.get(name, 0.0) + _collection_seconds(block)

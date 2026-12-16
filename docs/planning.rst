@@ -517,8 +517,19 @@ executed:
   ``time_share``, each program's share counts the science its targets have collected
   (``collected_seconds``) plus what the plan has given them so far. The scheduler
   re-ranks the requests after every snapshot, so a program falling behind its share
-  moves up; local search values each snapshot by the shares in the plan before it;
-  CP-SAT uses the shares at the start of each chunk.
+  moves up. A program's share at a snapshot counts only the science that comes before
+  that snapshot in time: the value recorded on each entry uses the collection that
+  precedes its decision, whatever order the snapshots were placed in. Science locked
+  or committed later in the horizon is not counted as delivered until it has been
+  collected, though its exposure reserves its target and the time budgets at once.
+  Local search values each snapshot by the shares in the plan before it. CP-SAT
+  prices each candidate by the shares delivered before it in the order the solver
+  chooses, starting from the shares at the start of the chunk.
+* **Urgency.** With ``urgency_weight`` set, a planned snapshot's urgency is evaluated
+  at its own slew start, against its own visit deadline and visibility window, as
+  dispatch evaluates it when it selects the target. The value a request has at the
+  start of the horizon only orders the requests for placement. CP-SAT tabulates the
+  same urgency function at each step a candidate's slew can start on.
 * **Observation groups.** A target in a group (``observation_groups``, see
   :doc:`configuration`) has its earliest start and deadline narrowed by the group's
   window, its snapshots capped by the group's time budget beside its category's, and,
@@ -951,9 +962,9 @@ gave it, so the starting point is that plan. The search then tries:
 A change is kept when it is no worse than the current plan, or than the plan of
 ``history_length`` evaluated changes ago (late-acceptance hill climbing), which
 lets the search cross plateaus. A no-op consumes the attempt budget without
-advancing or skipping a history slot. The objective is merit-weighted science
-time, with each snapshot's
-completion deficit taken from the program shares in the plan before it. By default,
+advancing or skipping a history slot. The objective is science time weighted by
+dynamic merit, with each snapshot's urgency taken at its planned slew start and its
+completion deficit taken from the program shares delivered before it. By default,
 science keeps its value throughout its allowed window; equal-valued plans prefer
 earlier delivery. An explicit positive ``earliness_weight`` reduces a deadline
 snapshot's value as its start moves later. The best plan found is returned.
@@ -1026,8 +1037,8 @@ optimizes the same objective as local search, but chooses which snapshots to obs
 and in what order by solving a constraint model rather than by trying changes one at
 a time.
 
-The horizon is solved in consecutive ``chunk`` lengths (three hours by default). A
-chunk holds the snapshots whose slews start in it; a snapshot may finish in the next.
+The horizon is solved in consecutive ``chunk`` lengths (an hour and a half by default).
+A chunk holds the snapshots whose slews start in it; a snapshot may finish in the next.
 For each chunk, a candidate is one snapshot of a request in one of its visibility
 windows (as many per window as the exposure needs and the window holds), with an
 optional arrival time and a collection length between its ``ss_min`` and ``ss_max``.
@@ -1050,9 +1061,12 @@ CP-SAT chooses candidates and their order:
   remove carries over; and every segment from the chunk's to the end of the horizon
   is kept within the limit, so a candidate is traded against the room it takes from
   everything after it (see `Planning within the recorder`_);
-* the objective is merit-weighted science, with the completion deficit at the chunk's
-  start and the earliness discount for requests with a deadline and for cadence
-  visits.
+* the objective is science weighted by dynamic merit: urgency at the step the
+  candidate's slew starts on, the completion deficit from the program shares
+  delivered before the candidate in the chosen order, and the earliness discount for
+  requests with a deadline and for cadence visits. The model works in integers, so
+  these values are rounded inside it; the solution is decoded with the scheduler's
+  exact checks, and the values a plan records are the unrounded ones.
 
 The battery is in the model too, where the battery limits the plan. The horizon
 from the chunk's run to its end is cut into sunlit and eclipse runs. Each candidate
@@ -1073,18 +1087,46 @@ the last word: a chunk whose solution does not hold up keeps the priority-first
 plan. The priority-first plan is hinted into the run and carry-over variables, so
 the solver starts from a feasible solution.
 
-The priority-first plan's snapshots in each chunk are the solver's starting hint,
-adjusted where the model's approximate slews need it, so the solver starts from a
-feasible solution. Each chunk finishes before the priority-first plan's next slew and
-leaves the exposure that plan collects later to it, so the rest of that plan can
-always follow. Because the model approximates slews (each target's roll is chosen
-before solving), each chunk's order is decoded with the scheduler's exact checks, as in
-local search. It is kept if, followed by the rest of the priority-first plan, it
-scores at least as well as that plan does from the same point; otherwise, or if the
-solver found no solution in its time, the priority-first plan's snapshots for the
-chunk are kept. The next chunk is solved from where the kept snapshots leave the
-spacecraft. Every plan therefore executes as planned and is never worse than the
-priority-first plan; ``solver_chunks_used`` shows which chunks the solver improved.
+Each chunk is solved against the plan as it then stands, which starts as the
+priority-first plan. After a chunk is kept, every snapshot of the plan is released
+where the exact decoding placed it, so the next chunk's snapshots, the plan after it,
+the time the model may use and the solver's hint all come from the current plan. A
+kept chunk that places more science than the plan had moves the plan after it later,
+and the chunks after it are bounded by where that plan now is.
+
+The plan's snapshots in a chunk are the solver's starting hint, adjusted where the
+model's approximate slews need it, so the solver starts from a feasible solution. The
+part of the plan after the chunk is left unchanged while the chunk is solved: the
+chunk finishes before that part's next slew and leaves it the exposure it collects.
+Three further rules bound a chunk:
+
+* A visit of a request with a cadence ends at least a cadence before that request's
+  next visit in the plan after the chunk. Without this the decoding would move that
+  next visit, and every snapshot after it, later.
+* A chunk's model may use up to one further chunk of empty time, where there is some
+  before the plan after the chunk. A flexible observation can then move to after an
+  observation whose visibility window is closing, so the plan fits both. The
+  look-ahead adds no solver budget.
+* A new snapshot placed before a fixed block, such as a pass or an activity, ends by
+  the last simulation step from which that block is still reached, because the slew
+  into the block starts on a step. A fixed block's own slew keeps the time the plan
+  gave it, which need not be on a step, and a hold that keeps the attitude it finds
+  is entered from the attitude of the task before it.
+
+Because the model approximates slews (each target's roll is chosen before solving),
+each chunk's order is decoded with the scheduler's exact checks, as in local search.
+It is kept if the whole plan, with the chunk's new snapshots followed by the plan
+after the chunk, scores higher than the plan the scheduler had, or scores the same
+with its science no later. Otherwise, or if the solver found no solution in its time,
+the plan's snapshots for the chunk are kept. Every plan therefore executes as planned
+and is never worse than the priority-first plan; ``solver_chunks_used`` shows which
+chunks kept the solver's snapshots.
+
+After the chunks, the scheduler looks for one timed visit, or one request with a
+deadline, that the plan has left out, and tries inserting it where the plan first
+runs past its deadline, and one position earlier. The insertion is decoded exactly
+and is kept only if the plan's score rises. The log records a visit recovered this
+way.
 
 When a dispatch seed decodes to a better starting plan, that decoded plan is
 the incumbent for chunk hints and comparisons. Recorder and battery reservations
@@ -1142,10 +1184,23 @@ histories; wall-clock-ended searches are never reused.
   take, shared across the chunks, so it ends at the same point every run whatever the
   machine's speed; the wall-clock limit still applies. Set it, with ``workers`` 1 and
   ``seed``, for runs that repeat exactly;
-* ``chunk``: length of each chunk (default three hours);
-* ``workers``: CP-SAT search workers (default 8);
-* ``max_candidates``: candidates per chunk at most (default 120), those of the
-  priority-first plan first, then in priority order.
+* ``chunk``: length of each chunk (default an hour and a half). The search budget is
+  shared across the chunks, so shorter chunks each get less of it. Each model may use
+  up to one further chunk of empty time;
+* ``workers``: CP-SAT search workers (default 8). With one worker, a chunk whose model
+  has no delivered-share terms is searched by neighbourhood searches only, with
+  CP-SAT's full linearization; a chunk that has them is searched by the tree search,
+  with linearization off, because the shares are resolved by propagation;
+* ``max_candidates``: candidates per chunk at most (default 40), those of the
+  current plan first, then in priority order. A chunk's model grows with the square
+  of its candidates, and a search of a few seconds improves a small model more than a
+  large one, so raise it together with ``solver_time_limit``;
+* ``local_search_first``: run the local search before the chunks are solved, not
+  after (default ``False``). The local search runs for ``time_limit`` seconds or
+  ``max_iterations`` changes from the priority-first plan, and the chunks are then
+  solved from the searched plan, which is their hint and the plan each chunk has to
+  match or beat. It can also be set in a mission file as
+  ``scheduler.local_search_first``.
 
 ``time_limit`` defaults to 0 here; set it to spend that many seconds improving the
 solver's plan by local search afterwards. The plan's metadata records
@@ -1153,7 +1208,7 @@ solver's plan by local search afterwards. The plan's metadata records
 and time of the solver's plan before any local search.
 
 **Limitations.** Chunks are solved one after another. A chunk cannot borrow time or
-exposure the priority-first plan uses later, so improvements that would need to
+exposure the plan uses after it, beyond the one chunk of look-ahead, so improvements that would need to
 rearrange several chunks at once are left to local search. The model's slews are
 approximate; the exact decoding corrects them but can drop or shorten a snapshot the
 solver chose. With very short limits (well under a second per chunk) the solver may
@@ -1437,7 +1492,13 @@ as ``+alloc``.
 Each :class:`~conops.benchmark.BenchmarkResult` reports, measured the same way for every
 contender:
 
-* science time and merit-weighted science;
+* science time and ``dynamic_science``: the seconds actually collected, each weighted
+  by the dynamic ``merit`` the executed entry had when it was selected, including the
+  urgency, cadence, completion-deficit and allocation terms that apply. Repeated
+  visits use their own recorded values, and calibration earns none;
+* ``weighted_science``, the same seconds weighted by the targets' input merits. The
+  table labels the two columns ``dynamic value`` and ``fixed value``. Dynamic value is
+  what the planners optimise, so it is the one to compare them by;
 * time slewing, idle and in contact, and the number of observations;
 * each ToO's response time, and how many started by their deadline;
 * how many other requests with a deadline got their whole exposure;
