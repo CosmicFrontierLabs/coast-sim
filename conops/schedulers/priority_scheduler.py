@@ -1304,6 +1304,7 @@ class PriorityScheduler:
     def _reserve_fixed(self) -> None:
         """Start a timeline holding the locked entries and reachable passes."""
         self._reserving = True
+        earlier = getattr(self, "ctx", None)
         self.ctx = SchedulingContext(
             self.config,
             self.begin,
@@ -1314,6 +1315,16 @@ class PriorityScheduler:
             passes=self.passes,
             coverage=self.coverage,
         )
+        if (
+            isinstance(earlier, SchedulingContext)
+            and earlier.config is self.config
+            and earlier.ephem is self.ctx.ephem
+            and (earlier.ustart, earlier.uend) == (self.ctx.ustart, self.ctx.uend)
+        ):
+            # Each pass of a plan starts a context of the same configuration
+            # and span, in which the slews and rolls of the passes before it
+            # are the same.
+            self.ctx.share_memos(earlier)
         for target in self.targets:
             own = getattr(target, "own_timing", None)
             if isinstance(own, ObservationTiming):
