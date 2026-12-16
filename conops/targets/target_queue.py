@@ -19,6 +19,11 @@ from ..config.acs import scheduled_slew_time
 from ..config.config import housekeeping_while_waiting
 from ..config.data_storage import RecorderView
 from ..config.observation_categories import ObservationCategories
+from ..config.observation_groups import (
+    ObservationGroup,
+    ObservationGroups,
+    group_start_wait,
+)
 from ..ditl.ditl_log import DITLLog
 from ..simulation.slew import Slew
 from . import Pointing
@@ -91,6 +96,7 @@ class TargetQueue:
         self._requests_by_obsid: dict[int, Pointing] = {}
         """The requests behind those openings."""
         self._due_requests: list[Pointing] = []
+        self._held_outside_group: frozenset[int] = frozenset()
         """The requests whose protected start had come when the openings
         were computed."""
         self.log = log
@@ -314,6 +320,22 @@ class TargetQueue:
             return 0.0
         seconds = overhead(self.acs_config, self._timing(target))
         return float(seconds) if isinstance(seconds, (int, float)) else 0.0
+
+    def _member_seconds(self, target: Pointing) -> float:
+        """Seconds ``target`` still takes as a member of a group: the science
+        it has left, the calibration steps and step slews of a sequence
+        visit, and its setup and cleanup. The slews between members are not
+        counted."""
+        timing = self._timing(target)
+        budgets = (
+            getattr(timing, "setup_seconds", 0.0),
+            getattr(timing, "cleanup_seconds", 0.0),
+        )
+        return (
+            float(target.exptime or 0.0)
+            + self._visit_overhead(target)
+            + sum(float(b) for b in budgets if isinstance(b, (int, float)))
+        )
 
     def _repoints_forbidden(self, target: Pointing) -> bool:
         """Whether an antenna repoint must not fall in an observation of ``target``."""
@@ -576,6 +598,161 @@ class TargetQueue:
         # Selected now, it collects after now.
         return start is None or utime >= start
 
+    def _finished(self, target: Pointing) -> bool:
+        """Whether ``target`` takes no more science: done, or with less
+        exposure left than its minimum snapshot."""
+        if target.done:
+            return True
+        left = getattr(target, "exptime", None)
+        return isinstance(left, (int, float)) and left < snapshot_min_seconds(target)
+
+    def _observable_later(self, target: Pointing, utime: float) -> bool:
+        """Whether ``target`` can still be selected at or after ``utime``:
+        its deadline has not passed, its budget has room for it and it is
+        visible again before the ephemeris ends."""
+        if not target.merit > 0:
+            return False
+        windows = getattr(target, "visit_windows", None)
+        if (
+            isinstance(windows, list)
+            and windows
+            and self._own_bounds(target, utime)[1] is None
+        ):
+            return False
+        _, deadline = self._bounds(target, utime)
+        if deadline is not None and utime > deadline:
+            return False
+        if not self._within_budget(target):
+            return False
+        visibility = getattr(target, "windows", None)
+        if not isinstance(visibility, list):
+            return True
+        return any(float(window[1]) > utime for window in visibility)
+
+    def _windows_to_take(self, target: Pointing, utime: float) -> list[float]:
+        """When each chance ``target`` still has to be observed closes, at
+        ``utime``: the deadline of each visit window not yet visited and
+        not yet closed, or the target's own deadline where it has no visit
+        windows. Empty for a target with no deadline of either kind, and
+        for one that is finished."""
+        if self._finished(target):
+            return []
+        windows = getattr(target, "visit_windows", None)
+        if isinstance(windows, list) and windows:
+            return [
+                float(window.deadline)
+                for index, window in enumerate(windows)
+                if window.deadline >= utime and not target.visit_complete(index)
+            ]
+        deadline = getattr(target, "deadline", None)
+        if isinstance(deadline, (int, float)) and deadline >= utime:
+            return [float(deadline)]
+        return []
+
+    def consecutive_holds(self, utime: float) -> dict[int, str]:
+        """The targets that a consecutive observation group keeps from being
+        selected at ``utime``, each with the reason.
+
+        A consecutive group's targets are observed in the order of its
+        members. A member waits for the members before it to finish, and
+        once one of the group has collected science, every target outside
+        the group waits until the group has finished. The group ends early
+        at a member that can no longer be observed, and the members after
+        it are then not observed at all.
+        """
+        groups = getattr(self.merit_model, "groups", None)
+        consecutive = (
+            groups.consecutive if isinstance(groups, ObservationGroups) else []
+        )
+        if not consecutive:
+            return {}
+        queued = {
+            int(target.obsid): target
+            for target in self.targets
+            if isinstance(getattr(target, "obsid", None), (int, float))
+        }
+        held: dict[int, str] = {}
+        open_to: dict[int, str] = {}
+        """The member each group under way is waiting for, with the group."""
+        for group in consecutive:
+            present = [queued[obsid] for obsid in group.members if obsid in queued]
+            unfinished = [t for t in present if not self._finished(t)]
+            if not unfinished:
+                continue
+            current = unfinished[0]
+            if not self._observable_later(current, utime):
+                for target in unfinished:
+                    held[int(target.obsid)] = (
+                        f"group {group.name!r} ended at member {current.obsid}, "
+                        "which can no longer be observed"
+                    )
+                continue
+            for target in unfinished[1:]:
+                held[int(target.obsid)] = (
+                    f"group {group.name!r} observes {current.obsid} first"
+                )
+            if len(unfinished) < len(present) or any(
+                t.collected_seconds > 0 for t in present
+            ):
+                open_to[int(current.obsid)] = group.name
+            elif not group.has_window:
+                # A group with no window of its own can begin later; a
+                # request whose window would close while the group runs
+                # cannot. The group waits for it (see group_start_wait).
+                members = set(group.members)
+                needed = sum(self._member_seconds(t) for t in unfinished)
+                closing = [
+                    (obsid, closes)
+                    for obsid, target in queued.items()
+                    if obsid not in members
+                    for closes in self._windows_to_take(target, utime)
+                ]
+                wait = group_start_wait(
+                    utime, needed, [(float("inf"), closes) for _, closes in closing]
+                )
+                if wait is not None:
+                    first = min(
+                        (pair for pair in closing if utime <= pair[1] < utime + needed),
+                        key=lambda pair: pair[1],
+                    )
+                    held[int(current.obsid)] = (
+                        f"group {group.name!r} has no window and waits for "
+                        f"{first[0]}, whose window closes before the group would end"
+                    )
+        outside: set[int] = set()
+        if open_to:
+            names = ", ".join(repr(name) for name in sorted(set(open_to.values())))
+            for obsid in queued:
+                if obsid not in open_to and obsid not in held:
+                    held[obsid] = f"group {names} is under way"
+                    outside.add(obsid)
+        self._held_outside_group = frozenset(outside)
+        return held
+
+    def groups_under_way(self) -> list[tuple[ObservationGroup, list[Pointing]]]:
+        """Each consecutive group that has begun and has members still to
+        observe, with those members in order. No science of a target outside
+        the group is observed until they have finished."""
+        groups = getattr(self.merit_model, "groups", None)
+        consecutive = (
+            groups.consecutive if isinstance(groups, ObservationGroups) else []
+        )
+        queued = {
+            int(target.obsid): target
+            for target in self.targets
+            if isinstance(getattr(target, "obsid", None), (int, float))
+        }
+        under_way = []
+        for group in consecutive:
+            present = [queued[obsid] for obsid in group.members if obsid in queued]
+            unfinished = [t for t in present if not self._finished(t)]
+            if unfinished and (
+                len(unfinished) < len(present)
+                or any(t.collected_seconds > 0 for t in present)
+            ):
+                under_way.append((group, unfinished))
+        return under_way
+
     def science_budget_left(self, target: Pointing) -> float | None:
         """Science the target may still collect within its time budgets; None without one."""
         # Cached for the selection under way: every candidate checks one time.
@@ -750,8 +927,16 @@ class TargetQueue:
         self._opening_utime = utime
         self._requests_by_obsid = {}
         self._due_requests = []
+        # A consecutive group under way takes no other science until it has
+        # finished, so no time is kept for a request it holds back: the
+        # group's own members would otherwise give way to a request that
+        # cannot be observed, and the group would stand idle.
+        self.consecutive_holds(utime)
+        held_outside = self._held_outside_group
         for other in self.targets:
             if other.done or other.merit <= 0:
+                continue
+            if int(other.obsid) in held_outside:
                 continue
             # A windowed request is kept for the visit it would be selected
             # for now, which its window may point elsewhere.
@@ -911,6 +1096,29 @@ class TargetQueue:
             and not t.done
             and self._open_at(t, utime)
         ]
+        held = self.consecutive_holds(utime)
+        if held:
+            kept = [t for t in targets if int(t.obsid) not in held]
+            if len(kept) < len(targets) and self.log is not None:
+                self.log.log_event(
+                    utime=utime,
+                    event_type="QUEUE",
+                    description=(
+                        f"{len(targets) - len(kept)} targets held back: "
+                        + "; ".join(
+                            sorted(
+                                {
+                                    held[int(t.obsid)]
+                                    for t in targets
+                                    if int(t.obsid) in held
+                                }
+                            )
+                        )
+                    ),
+                    obsid=None,
+                    acs_mode=None,
+                )
+            targets = kept
         # Candidates are scored, rather than the first in merit order taken,
         # when anything beyond base merit tells them apart. An allocation
         # does: its bonus is for the collection a candidate would make now,

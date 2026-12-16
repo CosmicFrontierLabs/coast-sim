@@ -166,6 +166,20 @@ class ActivityInterruption(BaseModel):
     disposition: Literal["resume", "restart"]
 
 
+class ParallelActivity(BaseModel):
+    """A stretch of a scheduled activity taken beside an observation: the
+    activity's instrument in the activity's mode while the observation's own
+    instruments observe."""
+
+    model_config = ConfigDict(frozen=True)
+    name: str
+    obsid: int | None = None
+    begin: float
+    end: float
+    instrument_modes: dict[str, str]
+    data_gb: float = Field(default=0.0, ge=0.0)
+
+
 class PlanEntry(BaseModel):
     """Class to define a entry in the Plan"""
 
@@ -180,6 +194,7 @@ class PlanEntry(BaseModel):
             "roll",
             "slewdist",
             "great_circle_deg",
+            "parallel_activities",
             "done",
             "exposure",
             "exporig",
@@ -297,6 +312,16 @@ class PlanEntry(BaseModel):
     )
     safe_hold: bool = Field(default=False, exclude_if=lambda v: v is False)
     activity_resumed: bool = Field(default=False, exclude_if=lambda v: v is False)
+    parallel_activities: list[ParallelActivity] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "The stretches of scheduled activities taken beside this "
+            "observation (ScheduledActivity.parallel_lead_seconds), in time "
+            "order: over each, the instrument named is in the activity's "
+            "mode in place of the observation's"
+        ),
+    )
     activity_interruption: ActivityInterruption | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -863,6 +888,15 @@ class PlanEntry(BaseModel):
             step = timing.cleanup_step_at(utime - end)
         if step is not None and step.instrument_modes:
             return dict(step.instrument_modes)
+        return modes
+
+    def parallel_modes_at(self, utime: float) -> dict[str, str]:
+        """The modes scheduled activities taken beside this observation put
+        their instruments in at ``utime``, by name; empty where none runs."""
+        modes: dict[str, str] = {}
+        for stretch in self.parallel_activities:
+            if stretch.begin <= utime < stretch.end:
+                modes.update(stretch.instrument_modes)
         return modes
 
     def effective_instrument_modes(self) -> dict[str, str]:

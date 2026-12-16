@@ -150,6 +150,17 @@ class InstrumentMode(ConfigModel):
         ),
     )
 
+    internal: bool = Field(
+        default=False,
+        description=(
+            "Whether the mode takes no light from the sky, such as a "
+            "calibration behind a closed shutter. A scheduled activity may "
+            "put the instrument in an internal mode beside another "
+            "instrument's observation (ScheduledActivity."
+            "parallel_lead_seconds), outside the payload's concurrency rules"
+        ),
+    )
+
     def power(self, in_eclipse: bool = False) -> float:
         """The mode's draw in watts."""
         if in_eclipse and self.eclipse_power_w is not None:

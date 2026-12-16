@@ -166,7 +166,13 @@ class DITLMixin:
         by_time = getattr(ppt, "instrument_modes_at", None)
         if utime is not None and callable(by_time):
             resolved = by_time(utime)
-            return resolved if isinstance(resolved, dict) else None
+            if not isinstance(resolved, dict):
+                return None
+            # A scheduled activity taken beside the observation has its
+            # instrument in its own mode.
+            beside = getattr(ppt, "parallel_modes_at", None)
+            extra = beside(utime) if callable(beside) else None
+            return {**resolved, **extra} if isinstance(extra, dict) else resolved
         modes = getattr(ppt, "effective_instrument_modes", None)
         # A test double's observation names no modes.
         resolved = modes() if callable(modes) else None
