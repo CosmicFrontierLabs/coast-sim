@@ -31,6 +31,7 @@ from ..config import MissionConfig
 from ..ditl.ditl_log import DITLLog
 from ..ditl.plan_validator import PLAN_SCIENCE_OBSTYPES, entry_obstype
 from ..targets import Plan, Pointing
+from ..targets.merit import MeritBreakdown
 from ..targets.plan_entry import snapshot_min_seconds
 from .battery import Additions
 from .priority_scheduler import (
@@ -281,9 +282,9 @@ class LocalSearchScheduler(PriorityScheduler):
             for b in self._greedy_timeline
             if not b.is_fixed and id(b.entry) not in fixed_entries
         ]
+        self._fixed = fixed
         self.initial_score = self._timeline_score(science)
 
-        self._fixed = fixed
         # A window that failed in priority order may fit in another order.
         for request in self._by_obsid.values():
             request.skipped.clear()
@@ -683,29 +684,33 @@ class LocalSearchScheduler(PriorityScheduler):
         return -math.inf if state.owed else state.score
 
     def _timeline_score(
-        self, science: Sequence[_Block], *, freeze_merits: bool = False
+        self,
+        science: Sequence[_Block],
+        *,
+        freeze_merits: bool = False,
     ) -> float:
         """Score a priority-first timeline's science blocks, in time order."""
         total = 0.0
+        science = sorted(
+            (b for b in science if int(b.entry.obsid) in self._by_obsid),
+            key=lambda b: float(b.entry.begin),
+        )
+        retained = sorted(self._fixed, key=lambda block: block.end)
+        cursor = 0
         programs = dict(self._delivered)
         left = dict(self._initial_allocated)
-        for block in sorted(science, key=lambda b: float(b.entry.begin)):
-            request = self._by_obsid.get(int(block.entry.obsid))
-            if request is None:
-                continue
-            value = self._value(request, program_shares(programs))
+        for block in science:
+            request = self._by_obsid[int(block.entry.obsid)]
+            before = float(block.entry.begin)
+            while cursor < len(retained) and retained[cursor].end <= before:
+                self._add_program_collection(programs, [retained[cursor]], before)
+                cursor += 1
+            value = self._value(request, program_shares(programs), block.entry)
             total += self._scored(
                 left, request, block, value, freeze_merits=freeze_merits
             )
-            self._add_program_seconds(programs, request, block)
+            self._add_program_collection(programs, [block], block.end)
         return total
-
-    @staticmethod
-    def _add_program_seconds(
-        programs: dict[str, float], request: _Request, block: _Block
-    ) -> None:
-        program = request.category.program_name
-        programs[program] = programs.get(program, 0.0) + _collection_seconds(block)
 
     def _scored(
         self,
@@ -722,12 +727,12 @@ class LocalSearchScheduler(PriorityScheduler):
         collection starts in, are worth ``_allocated_factor`` more, and use up
         that time in ``left``.
         """
-        contribution = self._contribution(request, block, value)
         scale = self._allocation_scale(left, request, block)
+        value = MeritBreakdown.allocated_value(value, scale)
         if freeze_merits:
             for entry in [block.entry, *block.steps]:
-                entry.merit = value * scale
-        return contribution * scale
+                entry.merit = value
+        return self._contribution(request, block, value)
 
     def _allocation_scale(
         self, left: dict[tuple[int, int], float], request: _Request, block: _Block
@@ -898,16 +903,21 @@ class LocalSearchScheduler(PriorityScheduler):
             # Freeze the value the snapshot has here onto its entry, with the
             # allocation's share, as the priority-first scheduler does: a
             # Target of Opportunity must beat it to interrupt the observation.
-            value = self._value(request, program_shares(state.programs))
+            programs = dict(state.programs)
+            self._add_program_collection(
+                programs, timeline[state.cursor : index], float(block.entry.begin)
+            )
+            value = self._value(request, program_shares(programs), block.entry)
             allocated_left = dict(state.allocated_left)
             scale = self._allocation_scale(allocated_left, request, block)
-            block.entry.merit = value * scale
-            score = state.score + self._contribution(request, block, value) * scale
+            value = MeritBreakdown.allocated_value(value, scale)
+            for entry in [block.entry, *block.steps]:
+                entry.merit = value
+            score = state.score + self._contribution(request, block, value)
 
             left = dict(state.remaining)
             left[obsid] = remaining - _collection_seconds(block)
-            programs = dict(state.programs)
-            self._add_program_seconds(programs, request, block)
+            self._add_program_collection(programs, [block], block.end)
             categories = dict(state.categories)
             name = request.category.name
             categories[name] = categories.get(name, 0.0) + _collection_seconds(block)

@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Generic, NamedTuple, TypeVar
 
 import numpy as np
 import numpy.typing as npt
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import ACSMode
 from ..common.vector import attitude_to_quat, quaternion_deltas
@@ -40,10 +40,18 @@ from ..config import MissionConfig
 from ..config.acs import scheduled_slew_time
 from ..simulation.slew import Slew
 from ..targets import Plan, Pointing
+from ..targets.merit import MeritModel
 from ..targets.plan_entry import (
     extra_data_gb,
     instrument_modes_of,
     snapshot_min_seconds,
+)
+from ._delivered_shares import (
+    DeliveredShares,
+    NodeScience,
+    ProgramCounters,
+    add_delivered_shares,
+    hint_delivered_shares,
 )
 from .context import Attitude
 from .local_search_scheduler import (
@@ -87,6 +95,9 @@ _SOLVED_CHUNK_CACHE_SIZE = 16
 _HINT_COMPLETION_SECONDS = 1.0
 """Seconds at most to derive a chunk's whole starting solution from its hint;
 it takes a few hundredths of a second."""
+
+_URGENCY_SCALE = 1_000_000
+"""Native urgency-factor resolution; exact decoding retains full float values."""
 
 
 _ModelT = TypeVar("_ModelT")
@@ -274,6 +285,20 @@ class _TaskHint(NamedTuple):
     """Its collection length, in seconds."""
 
 
+class _Urgency(BaseModel):
+    """Shared-model urgency at each possible decision step of a candidate."""
+
+    model_config = ConfigDict(frozen=True)
+
+    values: tuple[int, ...] = Field(min_length=1)
+    scale: int = Field(ge=1)
+    weight: float = Field(ge=0, allow_inf_nan=False)
+    earliness: float = 0.0
+    offset: float = 0.0
+    late: float = 0.0
+    allocation_bonus: float = 0.0
+
+
 class _Task:
     """One node of a chunk's circuit: the start, a pass, or a candidate snapshot.
 
@@ -305,7 +330,12 @@ class _Task:
         power: tuple[int, int] = (0, 0),
         spans: Sequence[_Span] = (),
         visit: int | None = None,
+        urgency: _Urgency | None = None,
+        science: NodeScience | None = None,
     ) -> None:
+        self.science = science or NodeScience()
+        """What the task adds to its program's delivered science, and how a
+        candidate's value follows the share delivered before it."""
         self.key = key
         """Request and window of a candidate snapshot; None for the start and passes."""
         self.visit = visit
@@ -336,6 +366,9 @@ class _Task:
         """The candidate's visibility window, in which its slew starts."""
         self.rate = rate
         """Objective value per second of collection."""
+        self.urgency = urgency
+        """Urgency at each step the candidate's slew can start on; None
+        where the request has none."""
         self.earliness = earliness
         """For a request with a deadline, value per second of collection lost
         per second the arrival is delayed."""
@@ -397,6 +430,7 @@ class _ChunkModel:
         battery: _ChunkBattery | None = None,
         allocated_left: Mapping[SpanKey, float] | None = None,
         category_caps: Sequence[tuple[int, Sequence[int]]] = (),
+        delivered_history: Mapping[str, float] | None = None,
     ) -> None:
         from ortools.sat.python import cp_model
 
@@ -448,6 +482,18 @@ class _ChunkModel:
             self._add_recorder(recorder) for recorder in self.recorders
         ]
         self._add_battery()
+        self.delivered_variables: ProgramCounters[cp_model.IntVar] | None = None
+        if delivered_history is not None and any(
+            task.science.allocated_share is not None and task.science.weight > 0
+            for task in tasks
+        ):
+            self.delivered_variables = add_delivered_shares(
+                self,
+                DeliveredShares(
+                    history=dict(delivered_history),
+                    nodes=tuple(task.science for task in tasks),
+                ),
+            )
 
     def _add_snapshot_constraints(self) -> None:
         """Keep each present candidate in its window and the chunk."""
@@ -520,7 +566,13 @@ class _ChunkModel:
         self.lateness: dict[int, cp_model.IntVar] = {}
         """Its overdue seconds, up to a cadence; its discount follows this."""
         for visits in visits_of.values():
-            if self.tasks[visits[0]].late == 0.0:
+            changing_value = any(
+                self.tasks[k].science.weight > 0
+                and self.tasks[k].science.allocated_share is not None
+                and self.tasks[k].science.late > 0
+                for k in visits
+            )
+            if self.tasks[visits[0]].late == 0.0 and not changing_value:
                 continue
             for n, j in enumerate(visits):
                 task = self.tasks[j]
@@ -537,25 +589,32 @@ class _ChunkModel:
                 # before it ends or, if none, when the request's next visit
                 # is. An absent visit's next_due is 0, no later than task.due.
                 earlier = [self.next_due[i] for i in visits[:n]]
-                due = self.due[j] = model.new_int_var(
-                    task.due,
-                    max(
-                        [
-                            task.due,
-                            *(_next_due_bound(self.tasks[i]) for i in visits[:n]),
-                        ]
-                    ),
-                    f"due{j}",
+                due_bound = max(
+                    [task.due, *(_next_due_bound(self.tasks[i]) for i in visits[:n])]
                 )
+                due = self.due[j] = model.new_int_var(task.due, due_bound, f"due{j}")
                 model.add_max_equality(due, [task.due, *earlier])
                 # Lateness up to a cadence costs value, so a visit after a
                 # long gap is still worth taking.
                 overdue = self.overdue[j] = model.new_int_var(
                     0, self.last_slew, f"overdue{j}"
                 )
-                model.add(overdue >= step * self.slew_step[j] - due).only_enforce_if(
-                    self.present[j]
-                )
+                if changing_value:
+                    # Delivered shares can make a zero origin rate positive,
+                    # or reverse its sign. A lower bound on lateness alone
+                    # would then let the solver invent delay to improve value.
+                    delay = model.new_int_var(
+                        -due_bound, self.last_slew, f"cadence_delay{j}"
+                    )
+                    model.add(delay == step * self.slew_step[j] - due).only_enforce_if(
+                        self.present[j]
+                    )
+                    model.add(delay == 0).only_enforce_if(~self.present[j])
+                    model.add_max_equality(overdue, [0, delay])
+                else:
+                    model.add(
+                        overdue >= step * self.slew_step[j] - due
+                    ).only_enforce_if(self.present[j])
                 lateness = self.lateness[j] = model.new_int_var(
                     0, task.cadence, f"lateness{j}"
                 )
@@ -619,6 +678,8 @@ class _ChunkModel:
         """A cadence candidate's collection times its lateness, which its
         discount follows; 0 if it is absent."""
         totals: dict[int, list[cp_model.IntVar]] = {}
+        self.urgency_factor: dict[int, cp_model.IntVar] = {}
+        self.urgency_counted: dict[int, cp_model.IntVar] = {}
         objective = []
         for k, task in enumerate(self.tasks):
             obsid = task.obsid
@@ -631,7 +692,7 @@ class _ChunkModel:
             model.add(counted == 0).only_enforce_if(~present[k])
             totals.setdefault(obsid, []).append(counted)
             objective.append((task.rate + task.offset) * counted)
-            if task.earliness > 0.0:
+            if task.earliness != 0.0:
                 # A late snapshot loses a fraction of its value, so a shorter
                 # one loses less: the discount is per second of collection.
                 # counted is 0 when the candidate is absent, and so is this.
@@ -647,6 +708,7 @@ class _ChunkModel:
                 )
                 model.add_multiplication_equality(product, [counted, self.lateness[k]])
                 objective.append(-task.late * product)
+            objective.extend(self._urgency_objective(k, task, counted))
         for obsid, counted_list in totals.items():
             model.add(sum(counted_list) <= int(budget[obsid]))
         # A snapshot below the request's minimum is the remainder of its
@@ -693,11 +755,64 @@ class _ChunkModel:
                 model.add(seconds == 0).only_enforce_if(~within)
                 used.setdefault(span.key, []).append(seconds)
                 objective.append(span.rate * seconds)
+                urgency = task.urgency
+                if urgency is not None and urgency.allocation_bonus != 0:
+                    valued = model.new_int_var(
+                        0, urgency.scale * task.collection[1], f"urgency_span{k}_{n}"
+                    )
+                    model.add_multiplication_equality(
+                        valued, [self.urgency_factor[k], seconds]
+                    )
+                    objective.append(
+                        urgency.weight
+                        * urgency.allocation_bonus
+                        / urgency.scale
+                        * valued
+                    )
         for key, seconds_list in used.items():
             left = self.allocated_left.get(key, 0.0)
             if np.isfinite(left):
                 model.add(sum(seconds_list) <= int(left))
         model.maximize(sum(objective))
+
+    def _urgency_objective(
+        self, k: int, task: _Task, counted: cp_model.IntVar
+    ) -> list[cp_model.LinearExpr]:
+        """Value collection at the chosen slew step, including absent candidates."""
+        urgency = task.urgency
+        if urgency is None:
+            return []
+        model = self.model
+        index = model.new_int_var(0, len(urgency.values) - 1, f"urgency_step{k}")
+        model.add(index == self.slew_step[k]).only_enforce_if(self.present[k])
+        model.add(index == 0).only_enforce_if(~self.present[k])
+        factor = self.urgency_factor[k] = model.new_int_var(
+            min(urgency.values), max(urgency.values), f"urgency_factor{k}"
+        )
+        model.add_element(index, urgency.values, factor)
+        valued = self.urgency_counted[k] = model.new_int_var(
+            0, urgency.scale * task.collection[1], f"urgency_collection{k}"
+        )
+        model.add_multiplication_equality(valued, [factor, counted])
+        rate = urgency.weight / urgency.scale
+        terms: list[cp_model.LinearExpr] = [rate * (1 + urgency.offset) * valued]
+        if urgency.earliness > 0:
+            delayed = model.new_int_var(
+                0,
+                urgency.scale * task.collection[1] * task.arrival[1],
+                f"urgency_delayed{k}",
+            )
+            model.add_multiplication_equality(delayed, [valued, self.arrival[k]])
+            terms.append(-rate * urgency.earliness * delayed)
+        if k in self.lateness and urgency.late > 0:
+            overdue = model.new_int_var(
+                0,
+                urgency.scale * task.collection[1] * task.cadence,
+                f"urgency_overdue{k}",
+            )
+            model.add_multiplication_equality(overdue, [valued, self.lateness[k]])
+            terms.append(-rate * urgency.late * overdue)
+        return terms
 
     def _add_recorder(
         self, recorder: _ChunkRecorder
@@ -998,6 +1113,7 @@ class _ChunkModel:
         ):
             self._hint_recorder(hint, recorder, in_segment, carry)
         self._hint_battery(hint)
+        hint_delivered_shares(self, hint)
         self._complete_hint()
 
     def _complete_hint(self) -> None:
@@ -1096,6 +1212,10 @@ class _ChunkModel:
         # Presolve can take longer than a short time limit leaves a chunk, and
         # the search does better with the time.
         solver.parameters.cp_model_presolve = False
+        if self.delivered_variables is not None:
+            # Resolve route-dependent share fractions by propagation, preserving
+            # the short chunk budget for the feasible hint and subsequent search.
+            solver.parameters.linearization_level = 0
         if workers == 1:
             # A single worker runs one tree search and none of the
             # neighbourhood searches that a multi-worker portfolio adds, and
@@ -1105,8 +1225,14 @@ class _ChunkModel:
             # around it; interleaving runs them in turn on the one worker, in
             # a fixed order, so the search still repeats exactly.
             solver.parameters.exploit_best_solution = True
-            solver.parameters.interleave_search = True
-            solver.parameters.use_lns_only = True
+            if self.delivered_variables is None:
+                # Without delivered-share variables the tree search seldom
+                # improves on the hint within a chunk's budget. Spend the
+                # budget on large-neighbourhood searches around the incumbent
+                # instead; interleaving runs them in turn on the one worker,
+                # in a fixed order, so the search still repeats exactly.
+                solver.parameters.interleave_search = True
+                solver.parameters.use_lns_only = True
         cache = (
             self.solve_cache
             if workers == 1 and deterministic_time is not None
@@ -1475,6 +1601,14 @@ class CpSatScheduler(LocalSearchScheduler):
             battery,
             state.allocated_left,
             self._category_caps(tasks, state),
+            delivered_history=(
+                state.programs
+                if any(
+                    task.science.allocated_share is not None and task.science.weight > 0
+                    for task in tasks
+                )
+                else None
+            ),
         )
         chunk.add_hint(
             self._hint(tasks, planned, origin_time, slews, budget, chunk_seconds)
@@ -1709,9 +1843,28 @@ class CpSatScheduler(LocalSearchScheduler):
                     (block.attitude_in, block.attitude_out),
                     (ready, ready),
                     duration=max(0, end - ready),
+                    science=self._fixed_science(block, origin_time),
                 )
             )
         return tasks
+
+    def _fixed_science(self, block: _Block, origin_time: float) -> NodeScience:
+        """Science a retained block delivers before the next native decision."""
+        if block.is_fixed:
+            return NodeScience()
+        seconds = sum(
+            entry.collection_seconds_between(
+                max(origin_time, self.ctx.ustart), block.end
+            )
+            for entry in block.steps or [block.entry]
+            if not entry.calibration
+        )
+        if seconds <= 0:
+            return NodeScience()
+        category = self.config.observation_categories.get_category(
+            int(block.entry.obsid)
+        )
+        return NodeScience(program=category.program_name, fixed_seconds=seconds)
 
     def _planned_in_chunk(
         self, hints: Sequence[_Block], origin_time: float, chunk_end: float
@@ -1903,13 +2056,27 @@ class CpSatScheduler(LocalSearchScheduler):
                     rate, earliness, offset, late = self._candidate_value(
                         request, shares, origin_time, bounds
                     )
+                    discount_earliness, discount_offset, discount_late = (
+                        self._candidate_discounts(request, origin_time, bounds)
+                    )
+                    urgency = self._candidate_urgency(
+                        request,
+                        origin_time,
+                        chunk_end,
+                        bounds,
+                        (w0, w1),
+                        visit,
+                        longest,
+                        latest,
+                        cadence or 0,
+                    )
                     # Allocated time is worth allocation_bonus more, beyond the rate.
                     spans = self._spans(
                         state,
                         obsid,
                         origin_time,
                         (earliest, latest),
-                        (self._allocated_factor - 1.0) * self._value(request, shares),
+                        (self._allocated_factor - 1.0) * rate,
                     )
                     data = self._candidate_data(target)
                     power = self._candidate_power(target, when)
@@ -1952,6 +2119,16 @@ class CpSatScheduler(LocalSearchScheduler):
                             data=data,
                             power=power,
                             visit=visit,
+                            urgency=urgency,
+                            science=NodeScience(
+                                program=request.category.program_name,
+                                allocated_share=request.category.time_share,
+                                weight=self._deficit_weight * request.value_factor,
+                                earliness=discount_earliness,
+                                offset=discount_offset,
+                                late=discount_late,
+                                allocation_bonus=self._allocated_factor - 1.0,
+                            ),
                         )
                         copy += 1
                         candidates.append((priority, rank, task))
@@ -2016,10 +2193,26 @@ class CpSatScheduler(LocalSearchScheduler):
         arrives, and one with a cadence the later after its visit is due, in
         proportion to the collection it gets.
         """
+        rate = self._value(request, shares)
+        if self._merit_model.urgency_weight > 0:
+            # The solver adds urgency at its decision variable, not the horizon.
+            rate -= request.value_factor * request.merit.urgency
+        earliness, offset, late = self._candidate_discounts(
+            request, origin_time, bounds, rate
+        )
+        return rate, earliness, offset, late
+
+    def _candidate_discounts(
+        self,
+        request: _Request,
+        origin_time: float,
+        bounds: tuple[float | None, float | None] | None,
+        rate: float = 1.0,
+    ) -> tuple[float, float, float]:
+        """Per-unit-value discount factors, shared by steady and urgent value."""
         ctx = self.ctx
         target = request.target
         setup = ctx.setup_for(int(target.obsid))
-        rate = self._value(request, shares)
         earliness = offset = late = 0.0
         earliest_start, deadline = (
             bounds if bounds is not None else (target.earliest_start, target.deadline)
@@ -2037,7 +2230,64 @@ class CpSatScheduler(LocalSearchScheduler):
             # visits keep to the cadence: a visit a whole cadence late
             # loses earliness_weight of its value.
             late = rate * self.earliness_weight / request.cadence
-        return rate, earliness, offset, late
+        return earliness, offset, late
+
+    def _candidate_urgency(
+        self,
+        request: _Request,
+        origin_time: float,
+        chunk_end: float,
+        bounds: tuple[float | None, float | None],
+        window: tuple[float, float],
+        visit: int | None,
+        longest: int,
+        latest: int,
+        cadence: int,
+    ) -> _Urgency | None:
+        """Tabulate the shared urgency function at native decision steps.
+
+        Fractions are conservatively quantised only inside the integer model.
+        Exact decoding and executed entries use the unrounded shared function.
+        """
+        merit = self._merit_model
+        if merit.urgency_weight == 0:
+            return None
+        deadline = (
+            request.target.visit_windows[visit].deadline
+            if visit is not None
+            else request.target.deadline
+        )
+        close = MeritModel.urgency_close(deadline, request.windows, window)
+        if close is None:
+            return None
+        # Bound all products (including configured earliness/cadence discounts)
+        # without overflowing CP-SAT's signed integer domains on long horizons.
+        scale = max(
+            1,
+            min(_URGENCY_SCALE, (2**60) // max(1, longest * max(latest, cadence, 1))),
+        )
+        last_step = max(
+            0, (int(round(chunk_end - origin_time)) - 1) // self.ctx.step_size
+        )
+        values = tuple(
+            int(
+                merit.urgency_factor(origin_time + n * self.ctx.step_size, close)
+                * scale
+            )
+            for n in range(last_step + 1)
+        )
+        earliness, offset, late = self._candidate_discounts(
+            request, origin_time, bounds
+        )
+        return _Urgency(
+            values=values,
+            scale=scale,
+            weight=merit.urgency_weight * request.value_factor,
+            earliness=earliness,
+            offset=offset,
+            late=late,
+            allocation_bonus=self._allocated_factor - 1.0,
+        )
 
     def _hint(
         self,
