@@ -258,6 +258,9 @@ class SchedulingContext:
             self.config.solar_panel,
             observing_constraint_of(target, self.config.constraint),
             telescope=target.science_telescope(),
+            max_roll_from_optimum=(
+                self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
+            ),
         )
 
     def select_instrument_roll(

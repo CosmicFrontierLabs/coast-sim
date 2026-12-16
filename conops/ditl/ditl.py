@@ -401,6 +401,9 @@ class DITL(DITLMixin, DITLStats):
                     self.solar_panel,
                     observing_constraint_of(mounted_target, self.constraint),
                     drive_state=self.acs.solar_array_drive_state,
+                    max_roll_from_optimum=(
+                        self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
+                    ),
                 )
             else:
                 nominal_roll = optimum_body_roll(
@@ -995,6 +998,7 @@ class DITL(DITLMixin, DITLStats):
         mounted = entry.uses_mounted_attitude()
         if instrument_roll == -1.0:
             telescope = entry.science_telescope()
+            band = self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
             instrument_roll = (
                 optimum_instrument_roll(
                     entry.ra,
@@ -1005,6 +1009,7 @@ class DITL(DITLMixin, DITLStats):
                     self.solar_panel,
                     observing_constraint_of(entry, self.constraint),
                     drive_state=self.acs.solar_array_drive_state,
+                    max_roll_from_optimum=band,
                 )
                 if telescope is not None
                 else optimum_body_roll(
@@ -1015,6 +1020,7 @@ class DITL(DITLMixin, DITLStats):
                     self.solar_panel,
                     observing_constraint_of(entry, self.constraint),
                     drive_state=self.acs.solar_array_drive_state,
+                    max_roll_from_optimum=band,
                 )
             )
             entry.roll = instrument_roll

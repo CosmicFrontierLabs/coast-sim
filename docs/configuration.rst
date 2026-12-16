@@ -391,7 +391,9 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
   (``roll_deg`` or ``roll_offset_deg`` on the :class:`~conops.targets.Pointing`) may
   differ from the power-optimal roll, in degrees either way. An offset beyond it is
   rejected; a target with an absolute roll beyond it at some time is not observed
-  then. None allows any roll the constraints allow.
+  then. The limit also bounds the roll chosen to clear a constraint that excludes the
+  power-optimal roll: a target with no roll within the limit that clears the
+  constraint is not observed at that time. None allows any roll the constraints allow.
 * ``slew_before_visible`` (bool, default False): Whether a slew to a science target that is not visible yet may start before it becomes visible, timed to arrive as it does. If False, ACS waits until the target is visible before starting the slew, so the slew time after the target rises is lost. When True, a slew to a target that is not visible yet is not flown if it would arrive no earlier than the end of its plan entry.
 * ``stored_momentum`` (:class:`~conops.config.momentum.StoredMomentumConfig`): Optional planning-level momentum tracking
 * ``slew_algorithm`` (:class:`~conops.common.enums.SlewAlgorithm`): Algorithm for computing slew paths:

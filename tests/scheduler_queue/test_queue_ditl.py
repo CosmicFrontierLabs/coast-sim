@@ -1037,6 +1037,7 @@ class TestFetchNewPPT:
             queue_ditl.config.solar_panel,
             queue_ditl.config.constraint,
             drive_state=queue_ditl.acs.solar_array_drive_state,
+            max_roll_from_optimum=None,
         )
 
     def test_fetch_ppt_enqueues_slew_command(

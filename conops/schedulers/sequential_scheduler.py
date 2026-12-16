@@ -247,6 +247,7 @@ class SequentialScheduler:
         """
         is_entry = _is_plan_entry(target)
         telescope = target.science_telescope() if is_entry else None
+        band = self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
         if telescope is not None:
             roll = optimum_instrument_roll(
                 target.ra,
@@ -256,6 +257,7 @@ class SequentialScheduler:
                 telescope,
                 self.config.solar_panel,
                 observing_constraint_of(target, self.constraint),
+                max_roll_from_optimum=band,
             )
         else:
             roll = optimum_body_roll(
@@ -265,6 +267,7 @@ class SequentialScheduler:
                 self.ephem,
                 self.config.solar_panel,
                 observing_constraint_of(target, self.constraint),
+                max_roll_from_optimum=band,
             )
         target.roll = roll
         attitude = (
