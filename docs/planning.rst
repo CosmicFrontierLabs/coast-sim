@@ -525,7 +525,8 @@ executed:
   where the group prefers contiguity, the priority-first placement goes on with the
   group's other targets once it has placed one, so they are planned one after another
   as dispatch observes them; the local-search and CP-SAT planners start from that
-  order and keep the window and the budget.
+  order and keep the window and the budget. A group can also be consecutive (see
+  `Consecutive groups`_).
 * **Time budget.** A category with ``time_budget_seconds`` collects no more than
   that over the run: each snapshot is capped to what the plan leaves of it, counting
   what the category's targets had collected before the plan, and nothing is placed
@@ -573,6 +574,153 @@ end of cleanup. Planning a future interruption uses a separate request history
 so the spacecraft's actual collected science and completion state stay accurate.
 
 Without these weights, plans are built exactly as before.
+
+Consecutive groups
+^^^^^^^^^^^^^^^^^^
+
+A group with ``consecutive`` set is observed as one run of requests:
+
+* Its members are observed in the order of ``members``. A member does not begin
+  until every member before it has no exposure left to collect.
+* No science of a target outside the group is observed between the group's first
+  observation and its last.
+* Ground contacts, charging, thruster dumps and other scheduled activities may fall
+  between two of the group's observations, and between two snapshots of one member.
+  Time in which the next member is not visible is left idle.
+* A member that is an observation sequence is still observed one whole visit at a
+  time, with nothing inside the visit.
+
+This differs from a single observation sequence, which is one indivisible visit: a
+dump cannot be placed inside a sequence visit, but it can be placed between two
+members of a consecutive group.
+
+The group ends early at a member that can no longer be observed. The members after
+it are then not observed, because they follow it in the order. Members that are not
+among the run's targets are ignored when the order is applied.
+
+A group with no window of its own does not begin where doing so would close a
+time-bound request's window. A time-bound request is a target outside the group that
+has visit windows still to visit, or a deadline. The group takes no other science
+between its first observation and its last, so a request whose collection has to
+begin during that time could not be observed. The group can begin later and the
+request's window cannot be moved, so the group waits:
+
+* The time the group takes is counted as the exposure its members still have to
+  collect, the calibration steps and step slews of a member that is an observation
+  sequence, and each member's setup and cleanup. This is a lower bound, because it
+  leaves out the slews between members and time a member is not visible.
+* The group waits where a request's window closes before the group would end and
+  the request cannot be observed before the group begins.
+* A planner leaves the request room for a whole visit, or its shortest snapshot,
+  from when its window opens, and then for the longest slew to the group. A visit
+  that begins by the end of its window may still be collecting after it, so the
+  group does not begin just after the window has closed.
+* The wait ends when the request has been observed or its window has closed.
+* Where time-bound windows keep closing within the time the group takes, the group
+  does not begin. Give such a group a ``window_start`` or a ``window_deadline``: a
+  group with a window of its own is not held, because its window says when it runs.
+* A group that has begun is not interrupted; the rule applies to its first
+  observation only.
+* A group under way does not wait for a request it holds back. Dispatch keeps no
+  time for such a request, so a member that is one whole visit is not passed over
+  because the request's latest start falls inside it. The request is observed
+  after the group if its window is still open.
+
+Dispatch applies the rule when it selects a target:
+
+* A member is not selected while a member before it is unfinished. The group's first
+  member competes on its own merit with every other target, and is held back while
+  a time-bound request's window would close before the group ends (see above).
+  Dispatch counts every unvisited window that is still open or yet to open, since at
+  the time of selection the request has not been observed.
+* Once any member has collected science, no target outside the group is selected
+  until the group has finished. This includes a Target of Opportunity, which is
+  queued and observed after the group. An observation of a member is not interrupted
+  for one.
+* The group ends where its current member cannot be selected again: its deadline or
+  its group's window has passed, its budget has no room for it, or it is not visible
+  again before the ephemeris ends. Dispatch logs the targets it holds back and why.
+
+The planners place consecutive groups in a pass of their own, before any other
+science, whatever the members' merit:
+
+* A group's blocks need time that holds no other science, so they are placed while
+  the timeline has only passes, activities, dumps and committed entries on it. Use
+  the group's ``window_start`` to keep a group from the start of a plan.
+* The first block of a group with no window is placed no earlier than the time-bound
+  requests allow (see above). A request counts as observable before the group where
+  the group begins at least one visit, or one shortest snapshot, after the request's
+  window opens. The planners place the time-bound requests afterwards, in the time
+  the group left before it.
+* Each snapshot of a member goes after the group's last block and before the next
+  committed science of another target.
+* The group's first block goes where the time before the next committed science of
+  another target is at least the time the group still takes, counted as above, or
+  where no such science follows. This is a lower bound on the time the group takes, so
+  a group can still end at committed science that follows it.
+* A member that cannot be finished ends the group in that plan. The members after it
+  are logged as not placed.
+* If a plan leaves out a member that still needs exposure, for example because it
+  cannot be observed during the plan's horizon, the plan also leaves out every member
+  after it. Placing them would observe them before the earlier member, which breaks
+  the group's order. The log names the member they are waiting for. In a rolling run,
+  the next plan that can place that member places it and then the members after it.
+* The other requests are then planned around the group. No planner places science in
+  the gaps between the group's blocks, and local search and CP-SAT do not move or
+  remove the group's blocks.
+* A group that has begun, in an earlier plan of a rolling run or before the run, is
+  placed first in the same way, so each replan goes on with it. A rolling run does not
+  cut a member's observation for a Target of Opportunity.
+
+Thruster dumps are reserved as for any plan (see `Planning within the wheels`_): a dump
+called for inside the group goes between two of its observations, and the pass that
+places the group again keeps the members already placed before the dump.
+
+Skipping an activity whose instrument is not in use
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An activity can serve one instrument, as a lamp calibration serves a spectrograph.
+Holding it while that instrument observes nothing for a day or more costs time and
+gives nothing. Such an activity names the instrument and an interval::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=3900,
+        for_instrument="Spectrograph",
+        skip_if_unused_seconds=36 * 3600,
+    )
+
+The activity is skipped where its start falls inside a stretch of at least
+``skip_if_unused_seconds`` in which ``for_instrument`` observes nothing. A skipped
+activity reserves no time, is not held and puts no data on the recorder. An
+observation uses an instrument where it names it, or where a step of its sequence
+does.
+
+Only a stretch that is known when the activity is decided counts, so the rule never
+depends on science that has not been placed:
+
+* The stretch begins at the instrument's last observation, or at the start of the
+  run where it has made none.
+* It ends at the end of a consecutive group under way that does not use the
+  instrument, because no other science is observed until that group has finished.
+  Where no such group is under way it ends now.
+
+Dispatch decides at every step, so an activity inside a group is skipped as soon as
+the group has begun and the stretch is long enough, before the group's next visit is
+selected. The planners decide once the consecutive groups are on the timeline: an
+activity inside a group that does not use its instrument is skipped where the group,
+from its first block to its last, is long enough, and the timeline is then laid out
+again without it. A group that began before the plan extends the stretch back to the
+instrument's last observation (``StartState.instrument_last_used``, which a rolling
+run fills in).
+
+In a rolling run an activity that a plan skipped is not offered to the later plans
+once its start window has closed.
+
+A thruster dump or a safe hold cannot be skipped. ``skipped_activities`` on the run and on the
+scheduler lists the activities skipped, and the log says when the instrument was
+unused.
 
 Planning within the recorder
 ----------------------------
