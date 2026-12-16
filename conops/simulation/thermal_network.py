@@ -171,6 +171,11 @@ class ThermalNetworkModel:
         return cls(radiators, network, power_sources)
 
     @property
+    def started(self) -> bool:
+        """Whether the temperatures have been advanced to a time."""
+        return self._utime is not None
+
+    @property
     def radiator_temperatures_k(self) -> dict[str, float]:
         """Current temperature of each radiator that has a thermal mass, by
         radiator name."""
@@ -271,6 +276,9 @@ class ThermalNetworkModel:
     def _settle(self) -> None:
         """Set the steady temperatures of the held inputs, where they exist."""
         for index in self._alone:
+            # A radiator that cannot emit has no steady temperature.
+            if self._radiative[index] <= 0.0:
+                continue
             radiator_index = self._radiator_index[index]
             steady = self._radiators[radiator_index].equilibrium_temperature_k(
                 float(self._internal_w[index]), *self._exposures[radiator_index]
@@ -278,10 +286,20 @@ class ThermalNetworkModel:
             if np.isfinite(steady):
                 self._temperature[index] = steady
         for group in self._groups:
-            if np.any(self._radiative[group] > 0.0):
-                self._temperature[group] = self._solve(
-                    group, self._temperature[group], None
-                )
+            radiative = self._radiative[group]
+            if not np.any(radiative > 0.0):
+                continue
+            heat_in_w = self._gain_w[group] + radiative * self._sink4[group]
+            if not np.any(heat_in_w > 0.0):
+                # No heat enters the group and it radiates to a sink at
+                # absolute zero, so it is steady only at absolute zero. The
+                # Newton iteration cannot reach that: its matrix is singular
+                # there.
+                self._temperature[group] = 0.0
+                continue
+            self._temperature[group] = self._solve(
+                group, self._temperature[group], None
+            )
 
     def _solve(
         self, group: npt.NDArray[np.intp], start: _FloatArray, seconds: float | None

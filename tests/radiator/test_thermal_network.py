@@ -10,6 +10,7 @@ from conops import DITL, QueueDITL
 from conops.common import ACSMode
 from conops.config import (
     Instrument,
+    MissionConfig,
     PowerDraw,
     Radiator,
     RadiatorConfiguration,
@@ -196,8 +197,45 @@ def test_names_must_resolve() -> None:
         )
 
 
-@pytest.mark.parametrize("kind", ["dispatch", "plan", "rolling"])
-def test_a_run_reports_nodes_heated_by_one_instrument(kind: str) -> None:
+def test_a_radiator_that_cannot_emit_keeps_its_configured_temperature() -> None:
+    model = ThermalNetworkModel(
+        [_radiator(emissivity=0.0, radiator_temperature_k=280.0)],
+        ThermalNetwork(start_at_equilibrium=True),
+    )
+    model.advance(0.0, [DARK], {})
+    assert model.radiator_temperatures_k == {"Panel": 280.0}
+
+
+def test_an_unheated_group_facing_absolute_zero_settles_there() -> None:
+    model = ThermalNetworkModel(
+        [_radiator(sink_temperature_k=0.0)],
+        ThermalNetwork(
+            nodes=[
+                ThermalNode(
+                    name="Bench",
+                    thermal_mass_j_per_k=40_000.0,
+                    subsystem="spacecraft_bus",
+                    subsystem_power_fraction=1.0,
+                )
+            ],
+            couplings=[
+                ThermalCoupling(between=("Bench", "Panel"), conductance_w_per_k=5.0)
+            ],
+            start_at_equilibrium=True,
+        ),
+    )
+    model.advance(0.0, [DARK], {})
+    assert model.radiator_temperatures_k == {"Panel": 0.0}
+    assert model.node_temperatures_k == {"Bench": 0.0}
+    # Heat that arrives afterwards warms it from there.
+    model.advance(600.0, [DARK], {"spacecraft_bus": 60.0})
+    model.advance(1200.0, [DARK], {})
+    assert model.node_temperatures_k["Bench"] > 0.0
+
+
+def _idle_run(kind: str, hours: float) -> tuple[DITL | QueueDITL, MissionConfig]:
+    """A run that only idles, with a detector heated by the camera and
+    conducting to a panel."""
     config = make_config(3)
     config.constraint.sun_constraint = None
     config.constraint.earth_constraint = None
@@ -235,7 +273,7 @@ def test_a_run_reports_nodes_heated_by_one_instrument(kind: str) -> None:
             ThermalCoupling(between=("Detector", "Panel"), conductance_w_per_k=3.0)
         ],
     )
-    end = BEGIN + timedelta(hours=3)
+    end = BEGIN + timedelta(hours=hours)
     run: DITL | QueueDITL
     if kind == "dispatch":
         run = QueueDITL(config=config, begin=BEGIN, end=end)
@@ -255,6 +293,12 @@ def test_a_run_reports_nodes_heated_by_one_instrument(kind: str) -> None:
             config, [], BEGIN, end, include_passes=False
         ).schedule()
         run = DITL(config=config, plan=plan, begin=BEGIN, end=end)
+    return run, config
+
+
+@pytest.mark.parametrize("kind", ["dispatch", "plan", "rolling"])
+def test_a_run_reports_nodes_heated_by_one_instrument(kind: str) -> None:
+    run, config = _idle_run(kind, hours=3)
     assert run.calc()
 
     samples = run.telemetry.housekeeping
@@ -278,3 +322,35 @@ def test_a_run_reports_nodes_heated_by_one_instrument(kind: str) -> None:
         last.thermal_node_temperatures_k["Detector"]
         > last.radiator_temperatures_k["Panel"]
     )
+
+
+@pytest.mark.parametrize("kind", ["dispatch", "plan", "rolling"])
+def test_a_later_interval_continues_from_the_last_temperatures(kind: str) -> None:
+    run, config = _idle_run(kind, hours=1)
+    assert run.calc()
+    samples = list(run.telemetry.housekeeping)
+
+    run.begin, run.end = run.end, run.end + timedelta(hours=1)
+    if isinstance(run, DITL) and not isinstance(run, RollingHorizonDITL):
+        run.plan = PriorityScheduler(
+            config, [], run.begin, run.end, include_passes=False
+        ).schedule()
+    assert run.calc()
+    resumed = len(samples)
+    samples += run.telemetry.housekeeping
+
+    reference = ThermalNetworkModel(
+        config.spacecraft_bus.radiators.radiators,
+        config.spacecraft_bus.thermal,
+        power_sources=["camera"],
+    )
+    for sample in samples:
+        reference.advance(sample.timestamp.timestamp(), [DARK], {"camera": 30.0})
+        assert sample.thermal_node_temperatures_k == pytest.approx(
+            reference.node_temperatures_k
+        )
+        assert sample.radiator_temperatures_k == pytest.approx(
+            reference.radiator_temperatures_k
+        )
+    # The second interval did not start again from the configured 250 K.
+    assert samples[resumed].thermal_node_temperatures_k["Detector"] < 249.0

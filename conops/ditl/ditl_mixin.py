@@ -522,8 +522,15 @@ class DITLMixin:
         return self.config.observation_categories.antenna_repoints(int(target.obsid))
 
     def _reset_thermal_network(self) -> None:
-        """Start the run's thermal node temperatures from the configured
-        values."""
+        """Start the thermal node temperatures from the configured values.
+
+        A later interval on the same simulation continues from the
+        temperatures the last one ended at, as it does from the battery
+        charge and the recorder volume.
+        """
+        current = getattr(self, "_thermal_network", None)
+        if current is not None and current.started:
+            return
         bus = self.config.spacecraft_bus
         radiators = getattr(bus, "radiators", None)
         network = getattr(bus, "thermal", None)
