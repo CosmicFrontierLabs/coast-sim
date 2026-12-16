@@ -498,6 +498,11 @@ class QueueDITL(DITLMixin, DITLStats):
                 continue
             if too.deadline is not None and utime > too.deadline:
                 continue
+            # Admission refuses a request that does not fit in its category's
+            # time budget, so the admission check is not run for it.
+            within_budget = getattr(self.queue, "_within_budget", None)
+            if within_budget is not None and not within_budget(target):
+                continue
             visibility_window = target.visible(utime, utime)
             if not visibility_window:
                 continue
@@ -526,6 +531,13 @@ class QueueDITL(DITLMixin, DITLStats):
             utime + ceil((cleanup_end - utime) / self.step_size) * self.step_size
         )
         if dispatch_time >= self._simulation_end_deadline():
+            return False
+        # Admission refuses a request whose next visit window is not open
+        # when the replacement would begin, so the check is not run for it.
+        outranking = [
+            item for item in outranking if self._visit_open_at(item[1], dispatch_time)
+        ]
+        if not outranking:
             return False
 
         if dispatch_time > utime:
@@ -716,6 +728,15 @@ class QueueDITL(DITLMixin, DITLStats):
                     )
                 )
         return volume
+
+    @staticmethod
+    def _visit_open_at(target: Pointing, utime: float) -> bool:
+        """Whether target may begin a visit at utime. This is true if it
+        has no visit windows or if its next visit window has opened."""
+        if not target.visit_windows:
+            return True
+        visit = target.next_visit(utime)
+        return visit is not None and target.visit_windows[visit].start <= utime
 
     def _preview_too_admission(
         self,
