@@ -513,11 +513,16 @@ class DITL(DITLMixin, DITLStats):
                 ),
             )
             drive_angles = self._solar_array_drive_telemetry()
+            telescope_ra, telescope_dec = self._telescope_line_of_sight(
+                ra, dec, roll, self.ppt
+            )
             hk = Housekeeping(
                 timestamp=datetime.fromtimestamp(self.utime[i], tz=timezone.utc),
                 ra=ra,
                 dec=dec,
                 roll=roll,
+                telescope_ra=telescope_ra,
+                telescope_dec=telescope_dec,
                 roll_offset_deg=roll_offset_deg,
                 acs_mode=mode,
                 collection_seconds=collection_seconds,
@@ -537,6 +542,9 @@ class DITL(DITLMixin, DITLStats):
                 recorder_fill_fraction=self.recorder.get_fill_fraction(),
                 recorder_alert=self.recorder.get_alert_level(),
                 sun_angle_deg=sun_angle_deg,
+                telescope_sun_angle_deg=self._compute_sun_angle(
+                    self.utime[i], telescope_ra, telescope_dec
+                ),
                 for_solid_angle_sr=for_solid_angle_sr,
                 in_eclipse=self.acs.in_eclipse,
                 star_tracker_hard_violations=self.acs.star_tracker_hard_violations,

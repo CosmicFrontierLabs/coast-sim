@@ -304,6 +304,44 @@ scope strings as the value.  Omitted modes retain their defaults.
        - power_generation
        - ground_contact
 
+Which axis a keep-out is about
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Where the telescope's boresight is the spacecraft's, a keep-out cone has one
+axis. Where a :class:`~conops.config.Telescope` is mounted off the spacecraft
+boresight (see `Telescope Instruments`_), the field a cone is put in decides
+which of the two axes it is about:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - Field
+     - Axis
+   * - ``sun_constraint``, ``anti_sun_constraint``, ``earth_constraint``,
+       ``moon_constraint``, ``orbit_constraint``, ``science_constraint``
+     - The telescope's line of sight: the target's RA/Dec. These are the
+       ``imaging_quality`` scope.
+   * - ``safety_constraint``, ACS ``slew_constraint``
+     - The spacecraft boresight, at every attitude the scope applies to: a
+       science attitude, a slew, an idle hold and a safe hold alike.
+   * - ``Telescope.constraint``
+     - That telescope's boresight, at the executed attitude.
+
+A keep-out that protects the spacecraft, such as a Sun and anti-Sun ring for
+the solar array and the radiators, therefore goes in ``safety_constraint``
+alone. A keep-out on what the telescope sees, such as the Earth or the Moon
+near the field of view, goes in an imaging-quality field. The same body in
+both places is held away from both axes: with a telescope 4 degrees from the
+spacecraft boresight toward the Sun's side, a 54 degree Sun cone in
+``sun_constraint`` and in ``safety_constraint`` keeps the telescope 54 degrees
+from the Sun and the spacecraft boresight 58, and COAST warns about it when the
+configuration is validated (:class:`~conops.config.SunConeOnBothAxesWarning`).
+
+The telemetry records both axes: ``ra``, ``dec`` and ``sun_angle_deg`` are the
+spacecraft boresight's, and ``telescope_ra``, ``telescope_dec`` and
+``telescope_sun_angle_deg`` the line of sight's (see :doc:`telemetry`).
+
 spacecraft_bus
 ~~~~~~~~~~~~~~
 
@@ -1274,6 +1312,7 @@ The :class:`~conops.config.Payload` contains the science instruments.
 * ``modes`` (list[:class:`~conops.config.InstrumentMode`]): The instrument's operating modes, each a ``name``, a ``power_w`` and an optional ``eclipse_power_w``. With modes, the instrument draws its mode's power and ``power_draw`` is unused. During an observation it is in the mode the request names for it (``instrument_modes`` on the target), or ``SCIENCE`` when the request uses it without naming a mode; a request naming no modes uses the instrument it names, or every instrument with modes, in ``SCIENCE``. Outside the observation, and during an observation that does not use it, the instrument is in ``IDLE``, unless it defines a mode named like the ACS mode (``SAFE``, ``SLEWING``, ``PASS``, ``CHARGING``, ``DESAT``), which then applies. ``IDLE`` and ``SCIENCE`` must be defined when any mode is; other modes are free to add, and a mode's ``observing`` flag, ``True`` unless set, says whether the instrument counts as observing in it for the payload's concurrency rules. A mode's ``science_data`` is what the instrument generates while collecting in that mode (a full frame against a region of interest, say); a mode without it generates the instrument's ``data_generation`` science data, and an instrument with modes that an observation does not use generates nothing during it
 * ``heater`` (:class:`~conops.config.Heater`): Optional thermal heater, by ACS mode
 * ``data_generation`` (:class:`~conops.config.DataGeneration`): Science data the instrument generates while collecting, and its housekeeping data; targets can set their own science data for it by its ``name``. See :doc:`data_management`
+* ``telescope`` (str, optional): The name of the payload's :class:`~conops.config.Telescope` the instrument observes through. A request that names the instrument is then pointed with that telescope's mounting, so the telescope's boresight, and not the spacecraft's, is put on the target (see `Telescope Instruments`_). It must name exactly one telescope of the payload. Default None: a request naming the instrument points the spacecraft boresight
 
 .. code-block:: python
 
@@ -1454,7 +1493,31 @@ A ``Telescope`` can be placed directly in ``Payload.instruments`` alongside any 
 Science target RA/Dec and roll are defined in the selected telescope frame. COAST
 converts them to the physical spacecraft attitude before evaluating body-mounted
 panels, radiators, trackers, slew-axis limits, and executed-attitude constraints.
-Telescope-local keep-outs must be roll-independent and are evaluated against the
+
+The telescope selected for a request is the one the request names, the one a plain
+instrument it names observes through (``Instrument.telescope``), or, for a request
+that names no instrument, the payload's telescope where it has exactly one. A
+payload with one telescope and several instruments behind it declares the
+instruments with ``telescope`` set to the telescope's name:
+
+.. code-block:: python
+
+   from conops.config import Instrument, Payload, Telescope
+
+   payload = Payload(
+       instruments=[
+           # The telescope, 4 degrees from the spacecraft boresight (+X) toward +Y
+           Telescope(name="Scope", boresight=(0.99756, 0.06976, 0.0)),
+           Instrument(name="Camera", telescope="Scope"),
+           Instrument(name="Spectrograph", telescope="Scope"),
+       ]
+   )
+
+A request naming ``Camera`` or ``Spectrograph`` then has the telescope's boresight on
+its target. `Which axis a keep-out is about`_ says which constraints are then about
+the telescope's line of sight and which about the spacecraft boresight.
+
+Telescope-local keep-outs must be roll-independent. They are evaluated against the
 science line of sight during target selection and against the transformed telescope
 boresight during execution. Put roll-dependent constraints for body-mounted hardware
 on the spacecraft constraint configuration, where spacecraft roll is defined.

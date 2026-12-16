@@ -1,12 +1,20 @@
 """create_ditl builds the simulation a configuration's scheduler section selects."""
 
 import importlib.util
+import math
 from datetime import timedelta
 
 import pytest
 from rust_ephem import TLEEphemeris
+from rust_ephem.constraints import SunConstraint
 
-from conops import DITL, QueueDITL, RollingHorizonDITL, create_ditl
+from conops import (
+    DITL,
+    QueueDITL,
+    RollingHorizonDITL,
+    angular_separation,
+    create_ditl,
+)
 from conops.benchmark.reproducibility import execution_record
 from conops.common import ObsType
 from conops.config import (
@@ -546,6 +554,139 @@ class TestResourceIsolation:
         assert records[0] == records[1]
         assert config.battery.battery_level == pytest.approx(0.8)
         assert config.recorder.current_volume_gb == 12.0
+
+
+@pytest.mark.parametrize(
+    "scheduler",
+    [SchedulerConfig(), SchedulerConfig(mode=SchedulerMode.PLANNED)],
+    ids=["dispatch", "planned"],
+)
+def test_an_instrument_behind_a_telescope_points_with_its_mounting(
+    scheduler: SchedulerConfig,
+) -> None:
+    """A plain instrument that observes through a telescope has the
+    telescope's boresight, 4 degrees from the spacecraft boresight here,
+    pointed at its target. The run executes that attitude, and the
+    telemetry gives the telescope's line of sight beside the spacecraft
+    boresight's."""
+    from conops.config import Instrument
+
+    config, targets = _setup(scheduler)
+    tilt = math.radians(4.0)
+    scope = Telescope(name="Scope", boresight=(math.cos(tilt), 0.0, math.sin(tilt)))
+    config.payload.instruments = [scope, Instrument(name="Camera", telescope="Scope")]
+    target = targets[0]
+    target.instrument_name = "Camera"
+
+    ditl = create_ditl(config, [target], BEGIN, END)
+
+    _run(ditl)
+    (entry,) = (e for e in ditl.plan.entries if e.obstype == ObsType.AT)
+    assert entry.instrument_name == "Camera"
+    assert entry.science_telescope() is scope
+    assert entry.uses_mounted_attitude()
+    collecting = [s for s in ditl.telemetry.housekeeping if s.collection_seconds]
+    assert collecting
+    for sample in collecting:
+        assert sample.ra is not None and sample.dec is not None
+        assert sample.telescope_ra is not None and sample.telescope_dec is not None
+        assert angular_separation(
+            sample.telescope_ra, sample.telescope_dec, target.ra, target.dec
+        ) == pytest.approx(0.0, abs=1e-3)
+        assert angular_separation(
+            sample.ra, sample.dec, target.ra, target.dec
+        ) == pytest.approx(4.0, abs=1e-3)
+        assert sample.sun_angle_deg is not None
+        assert sample.telescope_sun_angle_deg is not None
+        assert sample.telescope_sun_angle_deg != pytest.approx(
+            sample.sun_angle_deg, abs=1e-3
+        )
+
+
+def _sun_angles_observed(
+    scheduler: SchedulerConfig,
+    imaging: SunConstraint | None = None,
+    safety: SunConstraint | None = None,
+) -> tuple[float, float] | None:
+    """The Sun angles of the telescope's line of sight and of the spacecraft
+    boresight where one target is first observed through a telescope 4
+    degrees from the boresight, or None where it is not observed."""
+    from conops.config import Instrument
+
+    config, targets = _setup(scheduler)
+    tilt = math.radians(4.0)
+    config.payload.instruments = [
+        Telescope(name="Scope", boresight=(math.cos(tilt), math.sin(tilt), 0.0)),
+        Instrument(name="Camera", telescope="Scope"),
+    ]
+    config.constraint.sun_constraint = imaging
+    config.constraint.anti_sun_constraint = None
+    config.constraint.safety_constraint = safety
+    targets[0].instrument_name = "Camera"
+    ditl = create_ditl(config, targets[:1], BEGIN, END)
+    # Start away from the Sun, so the run does not begin inside a Sun cone
+    # on the spacecraft boresight.
+    ditl.acs.ra, ditl.acs.dec = 36.0, 14.0
+    assert ditl.calc()
+    for sample in ditl.telemetry.housekeeping:
+        if sample.collection_seconds:
+            assert sample.telescope_sun_angle_deg is not None
+            assert sample.sun_angle_deg is not None
+            return sample.telescope_sun_angle_deg, sample.sun_angle_deg
+    return None
+
+
+def _between_the_axes(scheduler: SchedulerConfig) -> float:
+    """A Sun angle between the telescope's and the spacecraft boresight's
+    where the target is observed with no Sun cone."""
+    free = _sun_angles_observed(scheduler)
+    assert free is not None
+    telescope, boresight = free
+    assert boresight - telescope > 3.0
+    return (telescope + boresight) / 2
+
+
+@pytest.mark.parametrize(
+    "scheduler",
+    [SchedulerConfig(), SchedulerConfig(mode=SchedulerMode.PLANNED)],
+    ids=["dispatch", "planned"],
+)
+def test_an_imaging_sun_cone_is_about_the_telescopes_line_of_sight(
+    scheduler: SchedulerConfig,
+) -> None:
+    """With the telescope 4 degrees from the spacecraft boresight, a Sun
+    cone between the two axes' Sun angles forbids the target as an imaging
+    constraint, which is about the telescope's line of sight."""
+    between = _between_the_axes(scheduler)
+
+    assert (
+        _sun_angles_observed(scheduler, imaging=SunConstraint(min_angle=between))
+        is None
+    )
+
+
+def test_a_safety_sun_cone_is_about_the_spacecraft_boresight() -> None:
+    """The same cone as the safety constraint, which is about the spacecraft
+    boresight, allows the target. Dispatch only: a planned run plans from
+    the default starting attitude, which points at the Sun and so lies
+    inside any Sun cone on the spacecraft boresight."""
+    scheduler = SchedulerConfig()
+    between = _between_the_axes(scheduler)
+
+    kept = _sun_angles_observed(scheduler, safety=SunConstraint(min_angle=between))
+    assert kept is not None
+    assert kept[1] >= between
+
+
+def test_without_a_mounted_telescope_the_line_of_sight_is_the_boresight() -> None:
+    config, targets = _setup(SchedulerConfig())
+
+    ditl = create_ditl(config, targets[:1], BEGIN, END)
+
+    _run(ditl)
+    for sample in ditl.telemetry.housekeeping:
+        assert (sample.telescope_ra, sample.telescope_dec) == (sample.ra, sample.dec)
+        assert sample.telescope_sun_angle_deg == sample.sun_angle_deg
 
 
 def test_registry_covers_every_scheduler_kind() -> None:

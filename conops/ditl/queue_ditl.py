@@ -3214,6 +3214,9 @@ class QueueDITL(DITLMixin, DITLStats):
             )
             roll_offset_deg = (roll - nominal_roll + 180.0) % 360.0 - 180.0
 
+        telescope_ra, telescope_dec = self._telescope_line_of_sight(
+            ra, dec, roll, self.ppt
+        )
         _q = attitude_to_quat(ra, dec, roll)
         momentum_sample = self._update_stored_momentum(utime, _pos, _q, index=ei)
         drive_angles = self._solar_array_drive_telemetry()
@@ -3222,6 +3225,8 @@ class QueueDITL(DITLMixin, DITLStats):
             ra=ra,
             dec=dec,
             roll=roll,
+            telescope_ra=telescope_ra,
+            telescope_dec=telescope_dec,
             roll_offset_deg=roll_offset_deg,
             acs_mode=mode,
             collection_seconds=self._collection_seconds_for_step(utime, mode),
@@ -3243,6 +3248,15 @@ class QueueDITL(DITLMixin, DITLStats):
             sun_angle_deg=self._compute_sun_angle(utime, ra, dec, ephem_index=ei),
             earth_angle_deg=self._compute_earth_angle(utime, ra, dec, ephem_index=ei),
             moon_angle_deg=self._compute_moon_angle(utime, ra, dec, ephem_index=ei),
+            telescope_sun_angle_deg=self._compute_sun_angle(
+                utime, telescope_ra, telescope_dec, ephem_index=ei
+            ),
+            telescope_earth_angle_deg=self._compute_earth_angle(
+                utime, telescope_ra, telescope_dec, ephem_index=ei
+            ),
+            telescope_moon_angle_deg=self._compute_moon_angle(
+                utime, telescope_ra, telescope_dec, ephem_index=ei
+            ),
             for_solid_angle_sr=(
                 self.constraint.instantaneous_field_of_regard(utime=utime)
                 if self.calculate_field_of_regard

@@ -200,15 +200,24 @@ class Constraint(ConfigModel):
     # FIXME: Constraint types should be more general
     sun_constraint: ConstraintConfig | None = Field(
         default=None,
-        description="Sun constraint configuration",
+        description=(
+            "Sun constraint configuration, about the target's line of sight "
+            "(the telescope's)"
+        ),
     )
     anti_sun_constraint: ConstraintConfig | None = Field(
         default=None,
-        description="Anti-sun constraint configuration",
+        description=(
+            "Anti-sun constraint configuration, about the target's line of sight "
+            "(the telescope's)"
+        ),
     )
     moon_constraint: ConstraintConfig | None = Field(
         default=None,
-        description="Moon constraint configuration",
+        description=(
+            "Moon constraint configuration, about the target's line of sight "
+            "(the telescope's)"
+        ),
     )
     science_in_eclipse: bool = Field(
         default=True,
@@ -230,7 +239,10 @@ class Constraint(ConfigModel):
     )
     earth_constraint: ConstraintConfig | None = Field(
         default=None,
-        description="Earth constraint configuration",
+        description=(
+            "Earth constraint configuration, about the target's line of sight "
+            "(the telescope's)"
+        ),
     )
     orbit_constraint: ConstraintConfig | None = Field(
         default=None,
@@ -251,9 +263,10 @@ class Constraint(ConfigModel):
     safety_constraint: ConstraintConfig | None = Field(
         default=None,
         description=(
-            "Additional hardware-safety constraint. Star-tracker hard, radiator "
-            "hard, and telescope hard constraints are also treated as safety "
-            "constraints."
+            "Additional hardware-safety constraint, about the spacecraft "
+            "boresight at every attitude, a science attitude included. "
+            "Star-tracker hard, radiator hard, and telescope hard constraints are "
+            "also treated as safety constraints."
         ),
     )
     ground_contact_constraint: ConstraintConfig | None = Field(

@@ -172,6 +172,10 @@ class Instrument(ConfigModel):
             Without modes it draws ``power_draw`` by ACS mode, as before.
         heater: Optional heater system.
         data_generation: Data generation characteristics.
+        telescope: Name of the payload's telescope the instrument observes
+            through. A request that names the instrument is then pointed
+            with that telescope's mounting. Without one, a request naming
+            the instrument points the spacecraft boresight.
     """
 
     instrument_type: Literal["Instrument"] = Field(
@@ -199,6 +203,15 @@ class Instrument(ConfigModel):
     )
     data_generation: DataGeneration = Field(
         default_factory=DataGeneration, description="Data generation characteristics"
+    )
+    telescope: str | None = Field(
+        default=None,
+        description=(
+            "Name of the payload's telescope this instrument observes through: "
+            "a request that names the instrument is pointed with that "
+            "telescope's mounting. None: a request naming the instrument points "
+            "the spacecraft boresight"
+        ),
     )
 
     @field_validator("modes")
@@ -634,6 +647,34 @@ class Payload(ConfigModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _instruments_name_their_telescopes(self) -> "Payload":
+        instruments = getattr(self, "instruments", None)
+        # A test double standing in for a payload has none.
+        if not isinstance(instruments, list):
+            return self
+        for instrument in instruments:
+            through = getattr(instrument, "telescope", None)
+            if through is None:
+                continue
+            if isinstance(instrument, Telescope):
+                raise ValueError(
+                    f"telescope {instrument.name!r} has a mounting of its own "
+                    "and cannot observe through another telescope"
+                )
+            matches = [
+                other
+                for other in instruments
+                if isinstance(other, Telescope) and other.name == through
+            ]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"instrument {instrument.name!r} observes through "
+                    f"{through!r}, which does not identify exactly one telescope "
+                    "of the payload"
+                )
+        return self
+
     @field_validator("instruments", mode="before")
     @classmethod
     def _inject_instrument_type(cls, v: Any) -> Any:
@@ -815,7 +856,9 @@ class Payload(ConfigModel):
         not; a name that does not is an error. Without a name, the payload's
         single telescope, or None where it has none or several, which keeps
         the body-+X target behaviour. A plain instrument has no mounting of
-        its own, so a target naming one points the body boresight at it.
+        its own, so a target naming one points the body boresight at it,
+        unless the instrument observes through a telescope (see
+        :meth:`telescope_behind`).
         """
         if instrument_name is not None:
             matches = [
@@ -837,6 +880,20 @@ class Payload(ConfigModel):
         if len(telescopes) > 1:
             return None
         return telescopes[0] if telescopes else None
+
+    def telescope_behind(self, instrument: Instrument | None) -> Telescope | None:
+        """The telescope whose mounting points a target observed with
+        ``instrument``: the instrument itself where it is a telescope, the
+        telescope a plain instrument observes through, or None."""
+        if isinstance(instrument, Telescope):
+            return instrument
+        through = getattr(instrument, "telescope", None)
+        if through is None:
+            return None
+        for other in self.instruments:
+            if isinstance(other, Telescope) and other.name == through:
+                return other
+        return None
 
     def housekeeping_generated(
         self, duration_seconds: float, *, mode: ACSMode | None = None

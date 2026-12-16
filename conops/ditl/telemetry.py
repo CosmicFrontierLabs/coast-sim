@@ -42,9 +42,14 @@ class Housekeeping(BaseModel):
 
     Attributes:
         timestamp: UTC timestamp of the recording
-        ra: Right ascension in degrees
-        dec: Declination in degrees
+        ra: Right ascension of the spacecraft boresight in degrees
+        dec: Declination of the spacecraft boresight in degrees
         roll: Roll angle in degrees
+        telescope_ra: Right ascension of the telescope's line of sight in
+            degrees: the boresight of the telescope observing, or of the
+            payload's one telescope, at the attitude held. The spacecraft
+            boresight's where no telescope has a mounting of its own
+        telescope_dec: Declination of the telescope's line of sight in degrees
         roll_offset_deg: Signed offset from the solar-optimal roll (degrees, [-180, 180)); meaningful only during SCIENCE mode
         acs_mode: Current ACS mode (SCIENCE, SLEWING, SAFE, SAA, etc.)
         panel_illumination: Solar panel illumination fraction (0-1)
@@ -58,7 +63,10 @@ class Housekeeping(BaseModel):
         recorder_volume_gb: Recorder data volume in Gb
         recorder_fill_fraction: Recorder fill fraction (0-1)
         recorder_alert: Recorder alert level (0/1/2)
-        sun_angle_deg: Angular distance from pointing to the Sun in degrees
+        sun_angle_deg: Angular distance from the spacecraft boresight to the Sun in degrees
+        telescope_sun_angle_deg: Angular distance from the telescope's line of sight to the Sun in degrees
+        telescope_earth_angle_deg: Angular distance from the telescope's line of sight to the Earth in degrees
+        telescope_moon_angle_deg: Angular distance from the telescope's line of sight to the Moon in degrees
         for_solid_angle_sr: Instantaneous field-of-regard solid angle in steradians
         in_eclipse: Whether spacecraft is in eclipse
         quat_w: Attitude quaternion scalar component (w)
@@ -78,8 +86,25 @@ class Housekeeping(BaseModel):
     """
 
     timestamp: datetime = Field(description="UTC timestamp")
-    ra: float | None = Field(default=None, description="Right ascension in degrees")
-    dec: float | None = Field(default=None, description="Declination in degrees")
+    ra: float | None = Field(
+        default=None,
+        description="Right ascension of the spacecraft boresight in degrees",
+    )
+    dec: float | None = Field(
+        default=None, description="Declination of the spacecraft boresight in degrees"
+    )
+    telescope_ra: float | None = Field(
+        default=None,
+        description=(
+            "Right ascension of the telescope's line of sight in degrees: the "
+            "boresight of the telescope observing, or of the payload's one "
+            "telescope, at the attitude held"
+        ),
+    )
+    telescope_dec: float | None = Field(
+        default=None,
+        description="Declination of the telescope's line of sight in degrees",
+    )
     roll: float | None = Field(default=0.0, description="Roll angle in degrees")
     roll_offset_deg: float | None = Field(
         default=None,
@@ -161,13 +186,36 @@ class Housekeeping(BaseModel):
         default=None, description="Recorder alert level (0/1/2)"
     )
     sun_angle_deg: float | None = Field(
-        default=None, description="Angular distance to Sun in degrees"
+        default=None,
+        description="Angular distance from the spacecraft boresight to Sun in degrees",
     )
     earth_angle_deg: float | None = Field(
-        default=None, description="Angular distance to Earth in degrees"
+        default=None,
+        description=(
+            "Angular distance from the spacecraft boresight to Earth in degrees"
+        ),
     )
     moon_angle_deg: float | None = Field(
-        default=None, description="Angular distance to Moon in degrees"
+        default=None,
+        description="Angular distance from the spacecraft boresight to Moon in degrees",
+    )
+    telescope_sun_angle_deg: float | None = Field(
+        default=None,
+        description=(
+            "Angular distance from the telescope's line of sight to Sun in degrees"
+        ),
+    )
+    telescope_earth_angle_deg: float | None = Field(
+        default=None,
+        description=(
+            "Angular distance from the telescope's line of sight to Earth in degrees"
+        ),
+    )
+    telescope_moon_angle_deg: float | None = Field(
+        default=None,
+        description=(
+            "Angular distance from the telescope's line of sight to Moon in degrees"
+        ),
     )
     for_solid_angle_sr: float | None = Field(
         default=None,
@@ -484,6 +532,31 @@ class HousekeepingList(list[Housekeeping]):
     def moon_angle_deg(self) -> list[float | None]:
         """Get moon angle values from all housekeeping records."""
         return [hk.moon_angle_deg for hk in self]
+
+    @property
+    def telescope_ra(self) -> list[float | None]:
+        """Get the telescope line of sight's RA from all housekeeping records."""
+        return [hk.telescope_ra for hk in self]
+
+    @property
+    def telescope_dec(self) -> list[float | None]:
+        """Get the telescope line of sight's Dec from all housekeeping records."""
+        return [hk.telescope_dec for hk in self]
+
+    @property
+    def telescope_sun_angle_deg(self) -> list[float | None]:
+        """Get the telescope's Sun angle from all housekeeping records."""
+        return [hk.telescope_sun_angle_deg for hk in self]
+
+    @property
+    def telescope_earth_angle_deg(self) -> list[float | None]:
+        """Get the telescope's Earth angle from all housekeeping records."""
+        return [hk.telescope_earth_angle_deg for hk in self]
+
+    @property
+    def telescope_moon_angle_deg(self) -> list[float | None]:
+        """Get the telescope's Moon angle from all housekeeping records."""
+        return [hk.telescope_moon_angle_deg for hk in self]
 
     @property
     def for_solid_angle_sr(self) -> list[float | None]:
