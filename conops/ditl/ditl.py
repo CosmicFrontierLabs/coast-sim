@@ -232,6 +232,7 @@ class DITL(DITLMixin, DITLStats):
                 self.passes = self.coverage.pass_times
 
         self._reset_stored_momentum_tracker()
+        self._reset_thermal_network()
 
         # Set up ACS ephemeris if not already set
         if self.acs.ephem is None:
@@ -513,6 +514,9 @@ class DITL(DITLMixin, DITLStats):
                 ),
             )
             drive_angles = self._solar_array_drive_telemetry()
+            radiator_temperatures, node_temperatures, radiator_heat_w = (
+                self._thermal_telemetry(self.utime[i], mode, bus_power, payload_power)
+            )
             hk = Housekeeping(
                 timestamp=datetime.fromtimestamp(self.utime[i], tz=timezone.utc),
                 ra=ra,
@@ -552,7 +556,9 @@ class DITL(DITLMixin, DITLStats):
                 else None,
                 radiator_sun_exposure=self.acs.radiator_sun_exposure,
                 radiator_earth_exposure=self.acs.radiator_earth_exposure,
-                radiator_heat_dissipation_w=self.acs.radiator_heat_dissipation_w,
+                radiator_heat_dissipation_w=radiator_heat_w,
+                radiator_temperatures_k=radiator_temperatures,
+                thermal_node_temperatures_k=node_temperatures,
                 sun_body_vector=sun_body_vector,
                 earth_body_vector=earth_body_vector,
                 quat_w=float(_q[0]),

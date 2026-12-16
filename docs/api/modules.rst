@@ -39,6 +39,7 @@ Core Modules
    conops.simulation.coverage
    conops.simulation.momentum
    conops.simulation.roll
+   conops.simulation.thermal_network
 
 Scheduling and Planning
 -----------------------

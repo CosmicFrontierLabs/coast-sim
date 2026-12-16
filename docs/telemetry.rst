@@ -128,6 +128,8 @@ The quaternion remains an inertial-to-body coordinate transform. Consequently, a
    - ``radiator_sun_exposure``: Area-weighted Sun exposure for all configured radiators (0-1)
    - ``radiator_earth_exposure``: Area-weighted Earth exposure for all configured radiators (0-1)
    - ``radiator_heat_dissipation_w``: Total first-order net radiator heat flow (W); positive rejects heat, negative absorbs net external radiative load
+   - ``radiator_temperatures_k``: Temperature in Kelvin of each radiator that has a thermal mass, by radiator name. ``None`` when no radiator has one. See "Radiator Thermal Mass" in :doc:`configuration`
+   - ``thermal_node_temperatures_k``: Temperature in Kelvin of each interior thermal node, by node name. ``None`` when none is configured. See "Thermal Nodes and Couplings" in :doc:`configuration`
 
 Radiator metrics are continuous performance signals, not binary "working/failing"
 states. Pointing can reduce heat rejection or even drive temporary net heat absorption
