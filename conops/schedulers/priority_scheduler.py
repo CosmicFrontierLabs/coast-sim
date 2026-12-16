@@ -23,7 +23,7 @@ from ..common.vector import quaternion_attitude_delta
 from ..config import MissionConfig
 from ..config.acs import scheduled_slew_time
 from ..config.observation_categories import ObservationCategory
-from ..config.observation_groups import ObservationGroup
+from ..config.observation_groups import ObservationGroup, group_start_wait
 from ..config.observation_timing import ObservationTiming
 from ..config.solar_panel import SolarArrayDriveState
 from ..ditl.ditl_log import DITLLog
@@ -541,6 +541,9 @@ class PriorityScheduler:
         """Targets whose visit stores more than the wheels' capacity from
         empty, or whose slew asks more of them at the slowest configured
         rate: not planned."""
+        self._placing_groups = False
+        """Whether the requests being placed are those of consecutive
+        observation groups, which are placed before the others."""
         self._slew_caps: dict[int, float] = {}
         """The fraction of the configured slew rates the slew into each
         target is flown at, by obsid, where its momentum did not fit the
@@ -1432,6 +1435,24 @@ class PriorityScheduler:
                     f"{limit:.2f} Gb from locked entries and housekeeping alone",
                 )
         self._energy = self._charged_energy(self.timeline)
+        self._place_consecutive_groups()
+
+    def _place_consecutive_groups(self) -> None:
+        """Place the requests of consecutive observation groups, before any
+        other science is planned.
+
+        A group needs time that holds no other science from its first
+        observation to its last, so its blocks are placed first and then
+        stay where they are: every planner plans the remaining science
+        around them (see :meth:`_open_gaps`).
+        """
+        if not self.config.observation_groups.consecutive:
+            return
+        self._placing_groups = True
+        try:
+            self._place_requests(self._with_allocated_time(self._requests()))
+        finally:
+            self._placing_groups = False
 
     def _recorder_ledger(self) -> RecorderLedgers:
         return RecorderLedgers(
@@ -1644,15 +1665,23 @@ class PriorityScheduler:
         # The request for the rest of a target's exposure can start with none,
         # all of it allocated, and take allocated seconds that do not fit.
         active = [request for request in requests if request.wants_more]
+        self._group_needed: dict[str, float] = defaultdict(float)
+        """Time the requests of each consecutive group still take (see
+        :meth:`_member_seconds`)."""
+        for request in active:
+            if request.group is not None and request.group.consecutive:
+                self._group_needed[request.group.name] += self._member_seconds(request)
         order = {id(request): k for k, request in enumerate(requests)}
         placed = dict.fromkeys(order, 0)
         self._program_seconds = dict(self._delivered)
         """Science by program: collected, committed and planned so far."""
         self._cut_short: list[_Request] = []
         """Requests a move has cut short since the last placement."""
-        following: ObservationGroup | None = None
+        following: ObservationGroup | None = self._group_under_way(active)
         """A group that prefers contiguity whose target was just placed: its
-        other targets go next, as the queue follows a group in dispatch."""
+        other targets go next, as the queue follows a group in dispatch. A
+        consecutive group is followed until it has finished, and from the
+        start where it is already under way."""
         continuing: _Request | None = None
         """A request whose remainder, shorter than ``ss_min``, fits directly
         after the snapshot of it just placed. The spacecraft is already at
@@ -1669,6 +1698,14 @@ class PriorityScheduler:
                     pool = members
                 else:
                     following = None
+            # A member of a consecutive group waits for the members before it.
+            pool = [r for r in pool if self._members_turn(r, active)]
+            if not pool:
+                # Every remaining request follows a group member that this
+                # plan is not placing, so none of them can be placed.
+                self._drop_members_waiting(active)
+                following = None
+                continue
             # The original order breaks ties only; a merge can change value
             # even when completion-deficit balancing is disabled. A remainder
             # shorter than ``ss_min`` is placed after every request that can
@@ -1729,7 +1766,8 @@ class PriorityScheduler:
                     continuing, continue_from = request, block.end
                 following = (
                     request.group
-                    if request.group is not None and request.group.prefer_contiguous
+                    if request.group is not None
+                    and (request.group.prefer_contiguous or request.group.consecutive)
                     else None
                 )
                 if request.wants_more:
@@ -1737,7 +1775,12 @@ class PriorityScheduler:
             # By identity: a request for allocated time can equal the request
             # for the rest of its target's exposure field for field.
             active[:] = [r for r in active if r is not request]
+            unfinished = request.remaining >= max(
+                request.minimum_snapshot, self.ctx.step_size
+            )
             self._return_allocated_time(request, active, order)
+            if unfinished:
+                self._end_consecutive_group(request, active)
 
         # Checked once all are placed: moving a snapshot later to make room
         # can cut short a request that was already finished.
@@ -1774,6 +1817,278 @@ class PriorityScheduler:
                     f"unplanned after {placed[id(request)]} snapshot(s)",
                     request.target.obsid,
                 )
+
+    def _consecutive_group(self, obsid: int) -> ObservationGroup | None:
+        """The consecutive observation group ``obsid`` is a member of, if any."""
+        group = self.config.observation_groups.group_of(obsid)
+        return group if group is not None and group.consecutive else None
+
+    def _members_turn(self, request: _Request, active: Sequence[_Request]) -> bool:
+        """Whether a request may be placed now as far as its group's order
+        goes: always, unless it is in a consecutive group and a member
+        before it still has exposure to collect."""
+        return self._waits_for(request, active) is None
+
+    def _waits_for(self, request: _Request, active: Sequence[_Request]) -> int | None:
+        """The first member of a consecutive group that ``request`` has to
+        follow and that is not finished, or None where it may be placed.
+
+        A member is finished when it has no exposure left once the science
+        on the timeline and the science committed outside it are counted.
+        An earlier member that still needs exposure blocks ``request`` even
+        when this plan is not placing that member (for example because it
+        cannot be observed in the horizon). Placing ``request`` would then
+        observe it out of order, so it is left for a later plan. A member
+        that is not among the scheduler's targets is ignored.
+        """
+        group = request.group
+        if group is None or not group.consecutive:
+            return None
+        position = group.members.index(int(request.target.obsid))
+        placing = {int(r.target.obsid) for r in active}
+        placed: dict[int, float] | None = None
+        for obsid in group.members[:position]:
+            if obsid in placing:
+                return obsid
+            target = self._targets_by_obsid.get(obsid)
+            if target is None or target.done:
+                continue
+            if placed is None:
+                placed = self._reserved_collection()
+            exptime = target.exptime if target.exptime is not None else target.ss_max
+            left = (
+                float(exptime)
+                - placed.get(obsid, 0.0)
+                - self.reserved_seconds.get(obsid, 0.0)
+            )
+            if left >= snapshot_min_seconds(target, self.ctx.step_size):
+                return obsid
+        return None
+
+    def _drop_members_waiting(self, active: list[_Request]) -> None:
+        """Remove each request whose consecutive group has an earlier member
+        that still needs exposure and is not being placed in this plan. Such
+        a request cannot be placed without breaking the group's order."""
+        placing = {int(r.target.obsid) for r in active}
+        waiting: dict[str, tuple[int, list[_Request]]] = {}
+        for request in active:
+            obsid = self._waits_for(request, active)
+            if obsid is None or obsid in placing or request.group is None:
+                continue
+            waiting.setdefault(request.group.name, (obsid, []))[1].append(request)
+        dropped = {id(r) for _, requests in waiting.values() for r in requests}
+        active[:] = [r for r in active if id(r) not in dropped]
+        for name, (obsid, requests) in waiting.items():
+            self._log(
+                self.ctx.ustart,
+                f"Consecutive group {name!r} waits for member {obsid}, which "
+                f"this plan does not place: members "
+                f"{sorted({int(r.target.obsid) for r in requests})} are not placed",
+                obsid,
+            )
+
+    def _group_under_way(self, active: Sequence[_Request]) -> ObservationGroup | None:
+        """A consecutive group that has begun and has members still to
+        place: one of its members has collected science, or has science
+        committed or kept on the timeline. Its remaining members are placed
+        before anything else."""
+        on_timeline = {
+            int(block.entry.obsid) for block in self.timeline if not block.is_fixed
+        }
+        begun = {
+            int(target.obsid)
+            for target in self.targets
+            if target.done
+            or target.collected_seconds > 0.0
+            or self.reserved_seconds.get(int(target.obsid), 0.0) > 0.0
+        }
+        for request in active:
+            group = request.group
+            if group is None or not group.consecutive:
+                continue
+            if any(obsid in on_timeline or obsid in begun for obsid in group.members):
+                return group
+        return None
+
+    def _end_consecutive_group(self, request: _Request, active: list[_Request]) -> None:
+        """End a consecutive group at a member that cannot be finished: the
+        members after it are not placed, since they follow it in order."""
+        group = request.group
+        if group is None or not group.consecutive:
+            return
+        obsid = int(request.target.obsid)
+        if any(int(r.target.obsid) == obsid for r in active):
+            return
+        dropped = [r for r in active if r.group is group]
+        if not dropped:
+            return
+        active[:] = [r for r in active if r.group is not group]
+        self._log(
+            self.ctx.ustart,
+            f"Consecutive group {group.name!r} ends at member {obsid}, which "
+            f"cannot be finished in this plan: members "
+            f"{sorted({int(r.target.obsid) for r in dropped})} are not placed",
+            obsid,
+        )
+
+    def _closed_gaps(self, timeline: Sequence[_Block]) -> frozenset[int]:
+        """The positions of ``timeline`` between the first and the last
+        block of a consecutive group, where no other science is placed."""
+        if not self.config.observation_groups.consecutive:
+            return frozenset()
+        spans: dict[str, tuple[int, int]] = {}
+        for index, block in enumerate(timeline):
+            if block.is_fixed:
+                continue
+            group = self._consecutive_group(int(block.entry.obsid))
+            if group is not None:
+                first, _ = spans.get(group.name, (index, index))
+                spans[group.name] = (first, index)
+        return frozenset(
+            index
+            for first, last in spans.values()
+            for index in range(first + 1, last + 1)
+        )
+
+    def _open_gaps(self, request: _Request) -> tuple[int, int, frozenset[int]]:
+        """The timeline positions a snapshot of ``request`` may be placed
+        at, as far as consecutive groups go: the first and last position,
+        and the positions between them that are closed.
+
+        No science of another target goes between the first and the last
+        block of a consecutive group. A member of such a group goes after
+        the group's last block and before the next science of another
+        target. The group's first block goes where the time before the next
+        science of another target is at least the exposure the group's
+        requests still have to place, or runs to the end of the horizon.
+        """
+        timeline = self.timeline
+        own = request.group if request.group is not None else None
+        if own is not None and not own.consecutive:
+            own = None
+        spans: dict[str, tuple[int, int]] = {}
+        own_members = set(own.members) if own is not None else set()
+        for index, block in enumerate(timeline):
+            if block.is_fixed:
+                continue
+            group = self._consecutive_group(int(block.entry.obsid))
+            if group is None:
+                continue
+            first, _ = spans.get(group.name, (index, index))
+            spans[group.name] = (first, index)
+        closed: set[int] = set()
+        for name, (first, last) in spans.items():
+            if own is None or name != own.name:
+                closed.update(range(first + 1, last + 1))
+        lowest, highest = 0, len(timeline)
+        if own is None:
+            return lowest, highest, frozenset(closed)
+        foreign = [
+            index
+            for index, block in enumerate(timeline)
+            if not block.is_fixed and int(block.entry.obsid) not in own_members
+        ]
+        if own.name in spans:
+            lowest = spans[own.name][1] + 1
+            highest = next((index for index in foreign if index >= lowest), highest)
+            return lowest, highest, frozenset(closed)
+        if self._begun_before_horizon(own):
+            return lowest, highest, frozenset(closed)
+        needed = self._group_needed.get(own.name, 0.0)
+        for index in range(len(timeline) + 1):
+            following = next((k for k in foreign if k >= index), None)
+            if following is None:
+                continue
+            pred = self._pred_at(index)
+            free_from = max(
+                self.ctx.ustart, pred.end if pred is not None else self.ctx.ustart
+            )
+            if float(timeline[following].entry.begin) - free_from < needed:
+                closed.add(index)
+        return lowest, highest, frozenset(closed)
+
+    def _member_seconds(self, request: _Request) -> float:
+        """Seconds a request still takes as a member of a consecutive group:
+        the science it has left, the calibration steps and step slews of a
+        sequence visit, and its setup and cleanup, as dispatch counts them.
+        The slews between members are not counted. A group whose visits are
+        mostly calibration runs far longer than its science, and it is the
+        whole run that closes another request's window."""
+        target = request.target
+        timing = self.ctx.timing_for(int(target.obsid))
+        overhead = 0.0
+        if isinstance(target, Pointing) and target.sequence is not None:
+            overhead = target.sequence_overhead_seconds(
+                self.config.spacecraft_bus.attitude_control, timing
+            )
+        return (
+            float(request.remaining)
+            + float(overhead)
+            + float(timing.setup_seconds)
+            + float(timing.cleanup_seconds)
+        )
+
+    def _group_start_wait(self, request: _Request, block: _Block) -> float | None:
+        """Until when the first observation of a consecutive group with no
+        window of its own waits, where ``block`` would begin the group and
+        close a time-bound request's window; None where the block may be
+        placed (see :func:`~conops.config.observation_groups.group_start_wait`).
+
+        The time-bound requests are the targets outside the group that
+        have visit windows still to visit, or a deadline. One can go before
+        the group where the group begins late enough to leave it a visit,
+        or its shortest snapshot, after its window opens, and then the
+        longest slew, from the request to the group.
+        """
+        group = request.group
+        if group is None or not group.consecutive or group.has_window:
+            return None
+        members = set(group.members)
+        if self._begun_before_horizon(group) or any(
+            not placed.is_fixed and int(placed.entry.obsid) in members
+            for placed in self.timeline
+        ):
+            return None
+        needed = self._group_needed.get(group.name, 0.0)
+        start = float(block.entry.collection_begin or block.ready)
+        slew = self._longest_slew_steps()
+        windows: list[tuple[float, float]] = []
+        for target in self.targets:
+            if int(target.obsid) in members or target.done:
+                continue
+            if target.visit_windows:
+                windows.extend(
+                    (
+                        window.start + target.per_visit_seconds + slew,
+                        window.deadline,
+                    )
+                    for index, window in enumerate(target.visit_windows)
+                    if window.deadline >= self.ctx.ustart
+                    and not target.visit_complete(index)
+                )
+            elif target.deadline is not None and target.deadline >= self.ctx.ustart:
+                windows.append(
+                    (
+                        self.ctx.ustart
+                        + snapshot_min_seconds(target, self.ctx.step_size)
+                        + slew,
+                        float(target.deadline),
+                    )
+                )
+        return group_start_wait(start, needed, windows)
+
+    def _begun_before_horizon(self, group: ObservationGroup) -> bool:
+        """Whether a member of ``group`` collected science before this plan."""
+        members = set(group.members)
+        return any(
+            int(target.obsid) in members
+            and (
+                target.done
+                or target.collected_seconds > 0.0
+                or self.reserved_seconds.get(int(target.obsid), 0.0) > 0.0
+            )
+            for target in self.targets
+        )
 
     def _reactivate_cut_short(
         self, active: list[_Request], order: Mapping[int, int]
@@ -2045,6 +2360,10 @@ class PriorityScheduler:
                     if k not in visited and window.deadline >= self.ctx.ustart
                 ]
                 remaining = target.per_visit_seconds * len(candidates)
+            grouped = merit_model.groups.position(int(target.obsid)) is not None
+            if grouped != self._placing_groups:
+                # Consecutive groups are placed in a pass of their own.
+                continue
             if (
                 target.done
                 or int(target.obsid) in self.held
@@ -3037,7 +3356,14 @@ class PriorityScheduler:
         the next contact and after; it is never shortened to fit.
         """
         recorder_full = battery_low = False
-        for index in range(len(self.timeline) + 1):
+        lowest, highest, closed = (
+            self._open_gaps(request)
+            if self.config.observation_groups.consecutive
+            else (0, len(self.timeline), frozenset())
+        )
+        for index in range(lowest, min(highest, len(self.timeline)) + 1):
+            if index in closed:
+                continue
             pred = self._pred_at(index)
             succ = self.timeline[index] if index < len(self.timeline) else None
 
@@ -3051,6 +3377,12 @@ class PriorityScheduler:
                     full = False
                     break
                 block, slew, succ_slew = candidate
+                wait = self._group_start_wait(request, block)
+                if wait is not None:
+                    # A group with no window does not begin where it would
+                    # close a time-bound request's window: try from later.
+                    after = self.ctx.ceil_step(wait)
+                    continue
                 # Include any change to the next tracking pass's ingress.
                 additions = [
                     *self._block_additions(block),
@@ -3290,6 +3622,9 @@ class PriorityScheduler:
         """
         request = self._movable.get(id(block))
         if request is None:
+            return False
+        if request.group is not None and request.group.consecutive:
+            # Its place among its group's blocks is fixed.
             return False
         if not request.timed:
             return True
