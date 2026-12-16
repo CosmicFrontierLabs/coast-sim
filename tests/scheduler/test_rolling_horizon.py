@@ -173,6 +173,62 @@ GRB = {
 }
 
 
+class TestPlanningContext:
+    def test_only_what_begins_inside_the_horizon_is_written(self) -> None:
+        # One plan for the run, so the plan holds only what that plan wrote.
+        options = {"replan_interval": timedelta(hours=7)}
+        written = _run(
+            6,
+            _patch_targets(6, minutes=240),
+            horizon=timedelta(hours=2),
+            context=timedelta(hours=5),
+            **options,
+        )
+        whole = _run(
+            6, _patch_targets(6, minutes=240), horizon=timedelta(hours=5), **options
+        )
+
+        cut = T0 + 2 * HOUR
+        assert written.plan.entries
+        assert all(float(e.begin) < cut for e in written.plan)
+        # The scheduler planned as far as the context: what it wrote is the
+        # start of the plan the longer horizon gives.
+        assert any(float(e.begin) >= cut for e in whole.plan)
+        assert [(int(e.obsid), float(e.begin)) for e in written.plan] == [
+            (int(e.obsid), float(e.begin)) for e in whole.plan if float(e.begin) < cut
+        ]
+        assert written.validate_plan_matches_execution() == []
+
+    def test_replans_with_context_execute_as_planned(self) -> None:
+        ditl = _run(
+            4,
+            _patch_targets(4, minutes=120),
+            horizon=timedelta(hours=2),
+            context=timedelta(hours=3),
+            replan_interval=timedelta(hours=1),
+        )
+
+        assert len(ditl.replans) == 4
+        assert ditl.validate_plan_matches_execution() == []
+        assert _executed_seconds(ditl) > 0
+
+    def test_no_context_plans_the_horizon(self) -> None:
+        ditl = _run(2, _patch_targets(2), horizon=timedelta(hours=2))
+
+        assert ditl.context == ditl.horizon
+
+    def test_context_shorter_than_the_horizon_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="context"):
+            RollingHorizonDITL(
+                _config(2),
+                [],
+                begin=BEGIN,
+                end=BEGIN + timedelta(hours=2),
+                horizon=timedelta(hours=2),
+                context=timedelta(hours=1),
+            )
+
+
 class TestPassPrediction:
     def test_the_runs_passes_are_predicted_once_for_every_plan(
         self, monkeypatch: pytest.MonkeyPatch

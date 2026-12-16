@@ -563,7 +563,7 @@ scheduler:
   successor_retries: 3
   # replanning: Replanning schedule for rolling mode
   replanning:
-    # horizon_seconds: How far ahead each plan looks
+    # horizon_seconds: How far ahead the plan written at each replan reaches
     horizon_seconds: 86400.0
     # replan_interval_seconds: Time between scheduled replans
     replan_interval_seconds: 43200.0

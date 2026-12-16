@@ -119,6 +119,9 @@ class TestReplanSettings:
         "settings",
         [
             {"horizon_seconds": 0},
+            {"context_seconds": 0},
+            # A plan cannot be written further ahead than it is planned.
+            {"horizon_seconds": 7200, "context_seconds": 3600},
             {"replan_interval_seconds": -1},
             {"commit_lead_time_seconds": -1},
         ],
@@ -126,6 +129,12 @@ class TestReplanSettings:
     def test_invalid_timing_is_rejected(self, settings: dict[str, float]) -> None:
         with pytest.raises(ValidationError):
             ReplanSettings.model_validate(settings)
+
+    def test_context_may_reach_past_the_horizon(self) -> None:
+        settings = ReplanSettings(horizon_seconds=3600, context_seconds=7200)
+
+        assert settings.context_seconds == 7200
+        assert ReplanSettings().context_seconds is None
 
 
 class TestSerialization:

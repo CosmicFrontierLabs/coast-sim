@@ -174,6 +174,11 @@ def create_ditl(
         begin=begin,
         end=end,
         horizon=timedelta(seconds=replanning.horizon_seconds),
+        context=(
+            None
+            if replanning.context_seconds is None
+            else timedelta(seconds=replanning.context_seconds)
+        ),
         replan_interval=timedelta(seconds=replanning.replan_interval_seconds),
         commit_lead_time=timedelta(seconds=replanning.commit_lead_time_seconds),
         rapid_replans=replanning.rapid_replans,

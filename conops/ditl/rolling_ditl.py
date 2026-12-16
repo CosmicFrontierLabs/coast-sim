@@ -134,7 +134,14 @@ class RollingHorizonDITL(DITL):
         ephem: Ephemeris; defaults to the one on the config's constraint.
         begin: Simulation start.
         end: Simulation end.
-        horizon: How far ahead each plan looks.
+        horizon: How far ahead the plan written at each replan reaches.
+        context: How far ahead each replan plans, when that is further than
+            ``horizon``. The scheduler plans this far, so that what it places
+            inside the horizon allows for what follows it, and only the
+            activities that begin inside the horizon are written to the plan
+            (with the rest of a sequence visit that begins there). Those
+            left out are planned again by the next replan. None plans the
+            horizon and writes all of it.
         replan_interval: Time between scheduled replans.
         commit_lead_time: Time between building a plan and it taking effect.
             Activities starting before then are kept from the previous plan.
@@ -177,6 +184,7 @@ class RollingHorizonDITL(DITL):
         end: datetime | None = None,
         *,
         horizon: timedelta = timedelta(days=1),
+        context: timedelta | None = None,
         replan_interval: timedelta = timedelta(hours=12),
         commit_lead_time: timedelta = timedelta(0),
         rapid_replans: bool = True,
@@ -193,6 +201,8 @@ class RollingHorizonDITL(DITL):
     ) -> None:
         if horizon <= timedelta(0) or replan_interval <= timedelta(0):
             raise ValueError("horizon and replan_interval must be positive")
+        if context is not None and context < horizon:
+            raise ValueError("context must be at least horizon")
         if allocator is not None and allocation is not None:
             raise ValueError("give allocator or allocation, not both")
         if commit_lead_time < timedelta(0):
@@ -213,6 +223,8 @@ class RollingHorizonDITL(DITL):
         self.activities = assign_obsids(activities)
         """Fixed-time activities every plan reserves."""
         self.horizon = horizon
+        self.context = horizon if context is None else context
+        """How far ahead each replan plans; the horizon unless longer."""
         self.replan_interval = replan_interval
         self.commit_lead_time = commit_lead_time
         self.rapid_replans = rapid_replans
@@ -700,6 +712,9 @@ class RollingHorizonDITL(DITL):
         if horizon_end <= start:
             # Committed entries fill this horizon; keep them without scheduling more.
             return committed, dropped, list(pinned), 0
+        # The scheduler plans to here; what begins after the horizon is
+        # context for what comes before it and is not written to the plan.
+        plan_end = min(utime + self.context.total_seconds(), self.uend)
         start_deficit_wh, start_drive_state = self._battery_start(utime, start, leading)
         if self.include_passes and self._run_passes is None:
             # Predicted once, as every plan would predict them for itself:
@@ -739,7 +754,7 @@ class RollingHorizonDITL(DITL):
             options["allocated"] = self.allocation.allocated(
                 [int(t.obsid) for t in targets if not t.done],
                 start,
-                horizon_end,
+                plan_end,
                 used,
             )
             options["allocation_bonus"] = self.allocation_bonus
@@ -811,7 +826,7 @@ class RollingHorizonDITL(DITL):
             # them, but their science counts towards their programs' shares.
             targets,
             _as_datetime(start),
-            _as_datetime(horizon_end),
+            _as_datetime(plan_end),
             step_size=self.step_size,
             include_passes=self.include_passes,
             log=log,
@@ -831,12 +846,37 @@ class RollingHorizonDITL(DITL):
             activities=activities,
             **options,  # type: ignore[arg-type]
         )
-        entries = scheduler.schedule().entries
+        entries = self._written(scheduler.schedule().entries, horizon_end)
         for entry in entries:
             hold = activity_holds.get(int(entry.obsid))
             if entry_obstype(entry) == ObsType.ACTIVITY and hold is not None:
                 entry.activity_hold_begin, entry.activity_hold_end = hold
         return (committed, dropped, [*pinned, *entries], len(scheduler.unplaced))
+
+    def _written(
+        self, entries: Sequence[PlanEntry], horizon_end: float
+    ) -> list[PlanEntry]:
+        """The planned entries that are written to the plan: those that begin
+        before ``horizon_end``, and the steps after it that continue a
+        sequence visit under way there, which is taken whole. With no
+        context beyond the horizon that is every entry."""
+        written: list[PlanEntry] = []
+        visit: tuple[int, int] | None = None
+        for entry in entries:
+            if float(entry.begin) < horizon_end:
+                written.append(entry)
+                visit = (
+                    self._visit_step(entry, visit) if entry.step is not None else None
+                )
+                continue
+            if visit is None or entry.step is None:
+                break
+            continued = self._visit_step(entry, visit, continuing=True)
+            if continued is None:
+                break
+            written.append(entry)
+            visit = continued
+        return written
 
     def _planning_targets(
         self, committed: Sequence[PlanEntry], *, cut_entry: PlanEntry | None = None

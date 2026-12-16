@@ -2095,9 +2095,11 @@ dispatch, so configurations without this section behave as before.
   (set it, with ``workers: 1`` and a ``seed``, for runs that repeat exactly),
   ``chunk_seconds``, ``workers``, ``max_candidates``
 * ``replanning`` (:class:`~conops.config.ReplanSettings`): for ``rolling`` mode,
-  ``horizon_seconds`` (default one day), ``replan_interval_seconds`` (default 12
-  hours), ``commit_lead_time_seconds`` (default 0), ``rapid_replans`` and
-  ``allow_interrupts`` (both default true)
+  ``horizon_seconds`` (default one day; how far ahead the plan written at each
+  replan reaches), ``context_seconds`` (unset by default; how far ahead each replan
+  plans when that is further than the horizon, see :doc:`planning`),
+  ``replan_interval_seconds`` (default 12 hours), ``commit_lead_time_seconds``
+  (default 0), ``rapid_replans`` and ``allow_interrupts`` (both default true)
 * ``allocation`` (:class:`~conops.config.AllocationSettings`, unset by default): a
   long-range allocator for ``dispatch`` and ``rolling`` modes, with ``bin_seconds``
   (default one day), ``efficiency`` (default 0.75), ``reserve``, the fraction of

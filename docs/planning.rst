@@ -1188,6 +1188,9 @@ rebuilds it as the simulation runs:
    of a sequence visit under way at that cutoff, since a visit is taken whole. The
    rest is planned again from where the committed activities leave the
    spacecraft, using each target's remaining exposure.
+   With a ``context`` longer than the horizon, each plan is built that far
+   ahead and only the activities that begin inside the horizon are written (see
+   `Planning further ahead than the plan is written`_).
 3. **Targets of Opportunity.** A ToO submitted with
    :meth:`~conops.ditl.rolling_ditl.RollingHorizonDITL.submit_too` joins the target
    pool when it becomes active and goes into the next scheduled plan. If its
@@ -1244,6 +1247,38 @@ rebuilds it as the simulation runs:
 Pass ``scheduler=LocalSearchScheduler`` or ``scheduler=CpSatScheduler`` (and, for example,
 ``scheduler_options={"time_limit": 10.0}`` or ``{"solver_time_limit": 10.0}``) to build
 each plan by local search or with CP-SAT.
+
+**Planning further ahead than the plan is written**
+
+How far ahead a replan plans and how much of that plan is written can be set
+apart. ``horizon`` is what is written: the command load. ``context``, when it is
+longer, is how far the scheduler plans. Each replan then builds a plan to the end
+of the context and writes the activities that begin inside the horizon, with the
+remaining steps of a sequence visit that begins there. What begins later is left
+out and planned again by the next replan.
+
+The context lets the scheduler place what is inside the horizon knowing what
+follows it. A time-bound visit just past the horizon is not blocked by what is
+placed before it, and a run of observations longer than the horizon can be started
+where a plan of the horizon alone could never hold the whole of it. It applies to
+every scheduler a rolling run can use. Planning time grows with the context.
+
+.. code-block:: python
+
+   ditl = RollingHorizonDITL(
+       config,
+       targets,
+       begin=begin,
+       end=end,
+       horizon=timedelta(days=3),  # written to the plan
+       context=timedelta(days=4),  # planned
+       replan_interval=timedelta(days=1),
+   )
+
+In a configuration the setting is ``replanning.context_seconds``. Unset, each
+replan plans the horizon and writes all of it. A context shorter than the horizon
+is rejected. A target placed only after the horizon is not counted among a
+replan's unplaced targets.
 
 **Results**
 
