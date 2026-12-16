@@ -722,6 +722,46 @@ A thruster dump or a safe hold cannot be skipped. ``skipped_activities`` on the 
 scheduler lists the activities skipped, and the log says when the instrument was
 unused.
 
+Activities taken beside an observation
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An activity that needs nothing of the sky, such as a lamp calibration behind a
+closed shutter, need not hold the spacecraft. It can be taken while another
+instrument observes::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=3900,
+        instrument_modes={"Spectrograph": "lamp"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=12 * 3600,
+        settled_seconds=40 * 60,
+    )
+
+The mode it puts ``for_instrument`` in must be one of that instrument's internal
+modes (``InstrumentMode.internal``), and the activity holds the attitude it finds.
+From ``parallel_lead_seconds`` before its start the activity is taken, a step at a
+time, beside an observation that is collecting science, where ``for_instrument`` is
+in a non-observing mode in that observation and the spacecraft has been at rest for
+``settled_seconds`` since its last slew to an observation ended. The observation
+keeps its science. Each stretch is recorded on the observation's plan entry
+(``PlanEntry.parallel_activities``), the instrument's mode and power follow it, and
+its share of the activity's data goes on the recorder. ``parallel_activities`` on
+the run lists the stretches.
+
+What is not taken this way is held as a block, shortened by what was taken, and
+no block is held for an activity taken whole. In dispatch, an activity that is
+also skippable is not taken beside an observation where it would be skipped.
+
+Dispatch decides at every step. A rolling planned run plans the block as any
+other, takes the activity beside the observations of its plan while the block is
+still ahead, and, once the whole activity is taken, plans again at once (where
+rapid replans are on) so that the block's time goes to science; a block a plan
+had already committed is then not commanded. A block planned before part of the
+activity was taken runs at its planned length. A run that follows one plan built
+ahead holds the block. A thruster dump or a safe hold cannot be taken this way.
+
 Planning within the recorder
 ----------------------------
 

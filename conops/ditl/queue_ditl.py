@@ -73,6 +73,7 @@ from ..targets.activity import uses_instrument, visit_seconds
 from ..targets.merit import MeritBreakdown, MeritModel
 from ..targets.plan_entry import (
     ActivityInterruption,
+    ParallelActivity,
     instrument_modes_of,
     observing_constraint_of,
     snapshot_min_seconds,
@@ -312,6 +313,19 @@ class QueueDITL(DITLMixin, DITLStats):
         self.skipped_activities: list[ScheduledActivity] = []
         """Activities not held because the instrument each serves observed
         nothing around it (``ScheduledActivity.skip_if_unused_seconds``)."""
+        self.parallel_activities: list[dict[str, object]] = []
+        """The stretches of scheduled activities taken beside observations
+        (``ScheduledActivity.parallel_lead_seconds``), in time order: the
+        activity's name and obsid, the host observation's obsid and name,
+        the stretch's begin and end, and whether it completed the activity."""
+        self._parallel_done: dict[int, float] = {}
+        """Seconds of each parallel activity taken so far, by its obsid."""
+        self._parallel_whole: dict[int, ScheduledActivity] = {}
+        """Each parallel activity as it was given, by its obsid."""
+        self._parallel_slews: list[float] = []
+        """When each observation's slew ended."""
+        self._parallel_host: object | None = None
+        self._check_parallel_activities()
         self._activity_end: float = 0.0
         self._activity_attitude: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._paused_activity: _PausedActivity | None = None
@@ -1031,6 +1045,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 self._sync_acs_slew_metadata()
                 mode = self.acs.get_mode(utime)
 
+            # Take a step of a parallel activity beside the observation
+            self._take_activities_in_parallel(utime, mode)
+
             # Begin or end a scheduled activity due now
             if self._manage_activities(utime, ra, dec, roll):
                 ra, dec, roll, obsid = self.acs.pointing(utime)
@@ -1177,6 +1194,206 @@ class QueueDITL(DITLMixin, DITLStats):
                 obsid=activity.obsid,
                 acs_mode=self.acs.acsmode,
             )
+
+    def _check_parallel_activities(self) -> None:
+        """Raise unless each parallel activity puts its instrument in one of
+        that instrument's internal modes."""
+        for activity in self.activities:
+            if not activity.parallel:
+                continue
+            name = activity.for_instrument
+            assert name is not None
+            instrument = next(
+                (i for i in self.config.payload.instruments if i.name == name), None
+            )
+            own = (
+                instrument.mode(activity.instrument_modes[name])
+                if instrument is not None
+                else None
+            )
+            if own is None or not own.internal:
+                raise ValueError(
+                    f"parallel activity {activity.name!r} needs "
+                    f"{activity.instrument_modes[name]!r} to be an internal mode "
+                    f"of {name!r} (InstrumentMode.internal)"
+                )
+            if activity.obsid is not None:
+                self._parallel_whole[activity.obsid] = activity
+
+    def _replace_activity(
+        self, old: ScheduledActivity, new: ScheduledActivity | None
+    ) -> None:
+        """Put ``new`` where ``old`` waits to be held, or take it away."""
+        kept: list[ScheduledActivity] = []
+        for waiting in self._activities_left:
+            if waiting is not old:
+                kept.append(waiting)
+            elif new is not None:
+                kept.append(new)
+        self._activities_left = kept
+        if self._activity_waiting is old:
+            self._activity_waiting = new
+
+    def _settled_for(self, activity: ScheduledActivity, utime: float) -> bool:
+        """Whether the spacecraft has been at rest long enough for
+        ``activity`` since the last slew that counts for it."""
+        if activity.settled_seconds <= 0.0:
+            return True
+        stopped = self._parallel_slews[-1] if self._parallel_slews else self.ustart
+        return utime - stopped >= activity.settled_seconds
+
+    def _parallel_host_at(self, utime: float, mode: ACSMode) -> Pointing | None:
+        """The observation collecting at ``utime``, beside which an activity
+        may be taken; None while slewing, settling, in a setup or cleanup
+        step, in an activity, charging or in safe mode."""
+        ppt = self.ppt
+        if (
+            ppt is None
+            or mode != ACSMode.SCIENCE
+            or self._active_activity is not None
+            or ppt == self.charging_ppt
+            or self.acs.in_safe_mode
+            or ppt.collection_begin is None
+            or ppt.collection_end is None
+            or not float(ppt.collection_begin) <= utime < float(ppt.collection_end)
+        ):
+            return None
+        return ppt
+
+    def _take_activities_in_parallel(self, utime: float, mode: ACSMode) -> None:
+        """Take a step of the first parallel activity that can be taken beside
+        the observation collecting now (``ScheduledActivity.
+        parallel_lead_seconds``): its instrument, in a non-observing mode in
+        the observation, is put in the activity's mode for the step, the
+        activity's data for the step is stored, and the block the activity
+        would hold is shortened by the step, or dropped once nothing is left
+        of it."""
+        if not self._parallel_whole:
+            return
+        ppt = self.ppt
+        if ppt is not None and ppt is not self._parallel_host:
+            self._parallel_host = ppt
+            if float(ppt.slewtime or 0.0) > 0.0:
+                self._parallel_slews.append(float(ppt.begin) + float(ppt.slewtime))
+        host = self._parallel_host_at(utime, mode)
+        if host is None:
+            return
+        host_modes = host.instrument_modes_at(utime)
+        payload = self.config.payload
+        for activity in self._activities_left:
+            if activity.parallel_from > utime:
+                break
+            name = activity.for_instrument
+            if not activity.parallel or name is None or activity.obsid is None:
+                continue
+            host_mode = host_modes.get(name)
+            if host_mode is not None and payload.observes_in(name, host_mode):
+                continue
+            if not self._settled_for(activity, utime):
+                continue
+            if activity.skippable:
+                since, until = self._instrument_unused(name, utime)
+                if activity.model_copy(update={"begin": utime}).skipped_in(
+                    since, until
+                ):
+                    continue
+            self._take_parallel_step(activity, host, utime)
+            return
+
+    def _take_parallel_step(
+        self, activity: ScheduledActivity, host: Pointing, utime: float
+    ) -> None:
+        assert activity.obsid is not None and host.collection_end is not None
+        whole = self._parallel_whole.get(activity.obsid, activity)
+        left = float(activity.duration_seconds)
+        taken = min(float(self.step_size), left, float(host.collection_end) - utime)
+        if taken <= 0.0:
+            return
+        data_gb = float(activity.data_gb) * taken / left
+        if data_gb > 0.0:
+            piece = activity.model_copy(update={"data_gb": data_gb})
+            self._add_activity_data(
+                data_gb,
+                piece.plan_entry(
+                    self.config,
+                    (float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
+                    begin=utime,
+                ),
+            )
+        end = utime + taken
+        stretches = host.parallel_activities
+        last = stretches[-1] if stretches else None
+        record = self.parallel_activities[-1] if self.parallel_activities else None
+        if (
+            last is not None
+            and record is not None
+            and last.obsid == activity.obsid
+            and last.end == utime
+            and record["host_obsid"] == host.obsid
+            and record["end"] == utime
+        ):
+            stretches[-1] = last.model_copy(
+                update={"end": end, "data_gb": last.data_gb + data_gb}
+            )
+            record["end"] = end
+        else:
+            stretches.append(
+                ParallelActivity(
+                    name=activity.name,
+                    obsid=activity.obsid,
+                    begin=utime,
+                    end=end,
+                    instrument_modes=activity.parallel_mode,
+                    data_gb=data_gb,
+                )
+            )
+            record = {
+                "name": activity.name,
+                "obsid": activity.obsid,
+                "host_obsid": host.obsid,
+                "host_name": host.name,
+                "begin": utime,
+                "end": end,
+                "completed": False,
+            }
+            self.parallel_activities.append(record)
+            self.log.log_event(
+                utime=utime,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} taken beside "
+                    f"{host.name} (obsid={host.obsid}), "
+                    f"{whole.duration_seconds - left:.0f}s of "
+                    f"{whole.duration_seconds:.0f}s done before"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+        done = self._parallel_done.get(activity.obsid, 0.0) + taken
+        self._parallel_done[activity.obsid] = done
+        if left <= taken:
+            record["completed"] = True
+            self._replace_activity(activity, None)
+            self.log.log_event(
+                utime=end,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} completed beside "
+                    "observations: no block is held for it"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+            return
+        self._replace_activity(
+            activity,
+            activity.model_copy(
+                update={
+                    "duration_seconds": left - taken,
+                    "data_gb": float(activity.data_gb) - data_gb,
+                }
+            ),
+        )
 
     def _manage_activities(
         self, utime: float, ra: float, dec: float, roll: float
